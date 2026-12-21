@@ -27,8 +27,21 @@ impl Default for QuitOptions {
 static LAST_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn is_running() -> bool {
-    !imp::processes().is_empty()
+    let running = !imp::processes().is_empty();
+    *LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), running));
+    running
 }
+
+/// The last answer of `is_running` when it is at most `max_age` old, for the window, which asks often.
+pub fn is_running_recent(max_age: Duration) -> bool {
+    let last = *LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    match last {
+        Some((at, running)) if at.elapsed() <= max_age => running,
+        _ => is_running(),
+    }
+}
+
+static LAST_CHECK: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 /// Close Claude and wait until all of its processes are gone.
 pub fn quit(opts: QuitOptions) -> Result<()> {
@@ -37,7 +50,7 @@ pub fn quit(opts: QuitOptions) -> Result<()> {
         return Ok(());
     }
     if let Some(main) = procs.iter().find(|p| p.main) {
-        *LAST_EXE.lock().unwrap() = Some(main.exe.clone());
+        *LAST_EXE.lock().unwrap_or_else(|e| e.into_inner()) = Some(main.exe.clone());
     }
     imp::ask_to_close(&procs)?;
     let deadline = Instant::now() + opts.timeout;
@@ -68,7 +81,7 @@ pub fn quit(opts: QuitOptions) -> Result<()> {
 
 /// Start Claude and wait a little for it to come up.
 pub fn open() -> Result<()> {
-    let last = LAST_EXE.lock().unwrap().clone();
+    let last = LAST_EXE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     imp::launch(last)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && !is_running() {
@@ -99,7 +112,8 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    use std::collections::HashSet;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
@@ -107,28 +121,52 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
+    /// The packaged (MSIX) app's own executable: C:\Program Files\WindowsApps\Claude_<version>_<arch>__<publisher>\
+    /// then claude.exe directly or one folder down (app\claude.exe). Anything deeper is not the app itself.
+    fn is_packaged_exe(exe: &Path) -> bool {
+        let s = exe.to_string_lossy().to_ascii_lowercase();
+        let Some(i) = s.find("\\windowsapps\\claude_") else { return false };
+        s[i + 1..].split('\\').count() <= 4
+    }
+
     fn is_desktop_exe(exe: &Path) -> bool {
         let named = exe.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("claude.exe")).unwrap_or(false);
-        named && exe.parent().map(|d| d.join("resources").join("app.asar").exists()).unwrap_or(false)
+        // WindowsApps may not let Relay look inside it, so a packaged claude.exe counts without the check.
+        named && (is_packaged_exe(exe) || exe.parent().map(|d| d.join("resources").join("app.asar").exists()).unwrap_or(false))
     }
 
     pub fn processes() -> Vec<ClaudeProcess> {
         let Ok(mut sys) = System::new() else { return vec![] };
+        // Names and parents come with the process list. Only claude.exe processes need their path read, and
+        // no command line is read: reading every process's command line is slow on Windows.
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let named: Vec<Pid> = sys
+            .processes()
+            .iter()
+            .filter(|(_, p)| p.name().to_string_lossy().eq_ignore_ascii_case("claude.exe"))
+            .map(|(pid, _)| *pid)
+            .collect();
+        if named.is_empty() {
+            return vec![];
+        }
         sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
+            ProcessesToUpdate::Some(&named),
+            false,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
         );
-        sys.processes()
-            .values()
-            .filter_map(|p| {
+        let desktop: Vec<(u32, PathBuf, Option<u32>)> = named
+            .iter()
+            .filter_map(|pid| {
+                let p = sys.process(*pid)?;
                 let exe = p.exe()?.to_path_buf();
-                if !is_desktop_exe(&exe) {
-                    return None;
-                }
-                let main = !p.cmd().iter().any(|a| a.to_string_lossy().starts_with("--type="));
-                Some(ClaudeProcess { pid: p.pid().as_u32(), exe, main })
+                is_desktop_exe(&exe).then(|| (pid.as_u32(), exe, p.parent().map(|x| x.as_u32())))
             })
+            .collect();
+        // Electron's helpers (renderer, GPU, utility) are children of the main process.
+        let pids: HashSet<u32> = desktop.iter().map(|d| d.0).collect();
+        desktop
+            .into_iter()
+            .map(|(pid, exe, parent)| ClaudeProcess { pid, exe, main: !parent.map(|pp| pids.contains(&pp)).unwrap_or(false) })
             .collect()
     }
 
@@ -168,8 +206,16 @@ mod imp {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     }
 
-    /// Where Claude may be installed, best first.
+    /// Where Claude may be installed, best first. Empty for the packaged (MSIX) app, which Windows only
+    /// starts through its own activation (its claude:// link), not from its WindowsApps folder.
     fn candidates(last: Option<PathBuf>) -> Vec<PathBuf> {
+        let packaged = match &last {
+            Some(exe) => is_packaged_exe(exe),
+            None => crate::paths::is_packaged_dir(&crate::paths::default_claude_dir()),
+        };
+        if packaged {
+            return vec![];
+        }
         let mut out = Vec::new();
         if let Some(l) = local_app_data() {
             // The installer's launcher, which always starts the newest installed version.
@@ -196,12 +242,11 @@ mod imp {
 
     pub fn launch(last: Option<PathBuf>) -> Result<()> {
         for exe in candidates(last) {
-            if exe.is_file() {
-                Command::new(&exe).creation_flags(DETACHED_PROCESS).spawn()?;
+            if exe.is_file() && Command::new(&exe).creation_flags(DETACHED_PROCESS).spawn().is_ok() {
                 return Ok(());
             }
         }
-        // Store installs: let Windows start it through its link handler.
+        // Packaged (MSIX) installs: let Windows start it through its link handler.
         open_url("claude://claude.ai/epitaxy")
     }
 

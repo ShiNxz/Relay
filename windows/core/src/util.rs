@@ -139,6 +139,18 @@ pub fn quoted(title: &str) -> String {
     format!("\"\u{2068}{title}\u{2069}\"")
 }
 
+/// The first 8 characters (ids are ASCII; a folder name may not be, so this never cuts inside a character).
 pub fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    let end = id.char_indices().nth(8).map(|(i, _)| i).unwrap_or(id.len());
+    &id[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn short_never_cuts_a_character() {
+        assert_eq!(super::short("3f9a1c2e-5b7d"), "3f9a1c2e");
+        assert_eq!(super::short("abc"), "abc");
+        assert_eq!(super::short("חשבון-עבודה"), "חשבון-עב");
+    }
 }

@@ -169,7 +169,7 @@ Edits change only the listed top-level keys; the rest of the file stays byte for
 
 The Windows app is new. Its core is the same logic as the macOS app, ported to Rust and tested in CI on Windows, but **it has not been tried with real accounts on a Windows PC yet**. If you use Claude on Windows, please try it and [open an issue](https://github.com/ShiNxz/Relay/issues) with what worked and what didn't. The most useful things to check:
 
-1. Does Relay find your accounts, chats and usage? (Claude's folder should be `%APPDATA%\Claude`.)
+1. Does Relay find your accounts, chats and usage? Claude's folder is `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude` for the current installer, the Store and WinGet, or `%APPDATA%\Claude` for older installs. Relay picks the one Claude used last and shows it on the Accounts screen when it finds nothing. If something goes wrong, attach `%APPDATA%\Relay\relay.log` (folder paths, counts and errors only, no logins).
 2. Does **Save** work while Claude is running, or does it ask to close Claude?
 3. Does **Switch** quit Claude cleanly, reopen it, and land on the other account?
 4. Do notifications show?

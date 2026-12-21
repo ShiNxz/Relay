@@ -417,14 +417,17 @@ fn open_when_up(session_id: String) {
 
 // MARK: Commands: state and chats
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_state(shared: State<Shared>) -> Value {
+    // The window asks for this on every change (twice a second while indexing), so the process list is
+    // read at most every few seconds, and never while holding the lock.
+    let running = claude_app::is_running_recent(Duration::from_secs(3));
     let mut s = lock(&shared);
-    s.claude_running = claude_app::is_running();
+    s.claude_running = running;
     s.state()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_sessions(shared: State<Shared>) -> Value {
     let mut s = lock(&shared);
     s.refresh();
@@ -436,12 +439,12 @@ fn list_sessions(shared: State<Shared>) -> Value {
     json!({ "activeAccountId": s.active(), "folders": folders, "sessions": sessions })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_edits(shared: State<Shared>, edits: Vec<SessionEdit>) -> Value {
     lock(&shared).store_plan(WriteIntent::Edits(edits), None, None)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_pull(shared: State<Shared>, items: Vec<PullItem>, open_after: Option<String>, note: Option<String>) -> Result<Value, String> {
     let mut s = lock(&shared);
     s.refresh();
@@ -450,7 +453,7 @@ fn preview_pull(shared: State<Shared>, items: Vec<PullItem>, open_after: Option<
     Ok(s.store_plan(WriteIntent::Pull { items, targets }, note, open_after))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_sync(shared: State<Shared>) -> Result<Value, String> {
     let mut s = lock(&shared);
     s.refresh();
@@ -474,14 +477,14 @@ fn preview_sync(shared: State<Shared>) -> Result<Value, String> {
     Ok(s.store_plan(intent, None, None))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_restore(shared: State<Shared>, backup_id: String) -> Result<Value, String> {
     let mut s = lock(&shared);
     let b = backups::list(&s.paths).into_iter().find(|b| b.id == backup_id).ok_or("Backup not found.")?;
     Ok(s.store_plan(WriteIntent::RestoreBackup(b), None, None))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn discard_plan(shared: State<Shared>, plan_id: String) {
     lock(&shared).plans.remove(&plan_id);
 }
@@ -528,14 +531,14 @@ async fn apply_plan(app: AppHandle, shared: State<'_, Shared>, plan_id: String) 
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_chat(app: AppHandle, shared: State<Shared>, session_id: String) -> Result<(), String> {
     // The window says so itself when the chat is archived.
     let _ = (app, shared);
     claude_app::open_url(&format!("claude://claude.ai/epitaxy/{session_id}")).map_err(|e| e.0)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reveal(app: AppHandle, path: String) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
     if p.is_dir() {
@@ -674,7 +677,7 @@ async fn save_login(app: AppHandle, shared: State<'_, Shared>, name: String, qui
     Ok(entry)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_profile(app: AppHandle, shared: State<Shared>, profile_id: String, name: String) -> Result<(), String> {
     let mut s = lock(&shared);
     let p = s.profiles.iter().find(|p| p.id == profile_id).cloned().ok_or("Saved login not found.")?;
@@ -685,7 +688,7 @@ fn rename_profile(app: AppHandle, shared: State<Shared>, profile_id: String, nam
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forget_profile(app: AppHandle, shared: State<Shared>, profile_id: String) -> Result<(), String> {
     let mut s = lock(&shared);
     let p = s.profiles.iter().find(|p| p.id == profile_id).cloned().ok_or("Saved login not found.")?;
@@ -698,7 +701,7 @@ fn forget_profile(app: AppHandle, shared: State<Shared>, profile_id: String) -> 
 
 /// Every field is optional; only the ones sent change. `syncSource: ""` means merge.
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
+#[tauri::command(async)]
 fn set_settings(
     app: AppHandle,
     shared: State<Shared>,
@@ -773,17 +776,17 @@ async fn search(shared: State<'_, Shared>, query: String, role: Option<Role>, or
     Ok(json!({ "groups": out, "elapsedMs": started.elapsed().as_millis() as u64 }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn index_now(app: AppHandle, shared: State<Shared>) {
     start_indexing(&app, shared.inner());
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cancel_index(shared: State<Shared>) {
     lock(&shared).index_cancel.store(true, Ordering::SeqCst);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_backups(shared: State<Shared>) -> Value {
     let s = lock(&shared);
     let list: Vec<Value> = backups::list(&s.paths).iter().map(|b| json!({
@@ -794,7 +797,7 @@ fn list_backups(shared: State<Shared>) -> Value {
     Value::Array(list)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn backup_now(shared: State<Shared>) -> Result<Value, String> {
     let mut s = lock(&shared);
     s.refresh();
@@ -920,6 +923,7 @@ fn refresh_usage(app: &AppHandle, shared: &Shared, evaluate: bool) {
     let active = paths.active_account_id();
     let current = active.as_deref().and_then(|a| map.get(a)).map(|u| usage::is_current(u, &events)).unwrap_or(false);
     let emails = index::account_emails(&paths.index_db());
+    let running = claude_app::is_running();
     {
         let mut s = lock(shared);
         s.usage = map;
@@ -927,7 +931,7 @@ fn refresh_usage(app: &AppHandle, shared: &Shared, evaluate: bool) {
         if !emails.is_empty() {
             s.emails = emails;
         }
-        s.claude_running = claude_app::is_running();
+        s.claude_running = running;
     }
     if evaluate {
         evaluate_auto_switch(app, shared);
@@ -1043,13 +1047,20 @@ fn start_indexing(app: &AppHandle, shared: &Shared) {
             }
         };
         let cancelled = || cancel.load(Ordering::SeqCst);
-        let result = index::update(&paths.index_db(), &paths.projects_root, settings, &mut report, &cancelled);
+        // A panic must not leave the index marked as running forever.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index::update(&paths.index_db(), &paths.projects_root, settings, &mut report, &cancelled)
+        }))
+        .unwrap_or_else(|_| Err("indexing stopped on an internal error".to_string()));
+        if let Err(e) = &result {
+            log_line(&paths, &format!("Indexing: {e}"));
+        }
+        let fresh = result.is_ok().then(|| (index::stats(&paths.index_db()), index::account_emails(&paths.index_db())));
         let restart = {
             let mut s = lock(&shared);
             s.index_progress = index::Progress::default();
-            if result.is_ok() {
-                s.index_stats = index::stats(&paths.index_db());
-                let emails = index::account_emails(&paths.index_db());
+            if let Some((stats, emails)) = fresh {
+                s.index_stats = stats;
                 if !emails.is_empty() {
                     s.emails = emails;
                 }
@@ -1065,58 +1076,98 @@ fn start_indexing(app: &AppHandle, shared: &Shared) {
 
 // MARK: Tray
 
-fn rebuild_tray(app: &AppHandle) {
-    let Some(tray) = app.tray_by_id("main") else { return };
-    let Some(shared) = app.try_state::<Shared>() else { return };
-    let menu = (|| -> tauri::Result<Menu<tauri::Wry>> {
-        let s = lock(shared.inner());
-        let m = Menu::new(app)?;
-        m.append(&MenuItem::with_id(app, "open", "Open Relay", true, None::<&str>)?)?;
-        m.append(&MenuItem::with_id(app, "search", "Search Chats", true, None::<&str>)?)?;
-        m.append(&PredefinedMenuItem::separator(app)?)?;
-        if s.switching {
-            let last = s.steps.last().cloned().unwrap_or_else(|| "starting".into());
-            m.append(&MenuItem::with_id(app, "status", format!("Switching: {last}"), false, None::<&str>)?)?;
-        } else {
-            m.append(&MenuItem::with_id(app, "header", "Claude account", false, None::<&str>)?)?;
-            let now = now_ms();
-            for id in s.account_ids() {
-                let active = s.active().as_deref() == Some(id.as_str());
-                let usage = s.usage.get(&id).map(|u| {
-                    let mut t = format!("   5h {}%", u.five_hour_now(now));
-                    if let Some(w) = u.seven_day_now(now) {
-                        t += &format!(" \u{00B7} wk {w}%");
-                    }
-                    t
-                }).unwrap_or_default();
-                let p = s.profile_of(&id);
-                let label = if active {
-                    format!("\u{2713} {}{usage}", s.title_of(&id))
-                } else if p.map(|p| !p.needs_login()).unwrap_or(false) {
-                    format!("     {}{usage}", s.title_of(&id))
-                } else {
-                    format!("     {} ({})", s.title_of(&id), if p.is_none() { "log in to save" } else { "log in again" })
-                };
-                m.append(&MenuItem::with_id(app, format!("acct:{id}"), label, !active, None::<&str>)?)?;
+/// What the tray menu shows, read from the state in one go.
+#[derive(Clone, Debug, PartialEq)]
+struct TrayModel {
+    /// The current step while a switch runs.
+    switching: Option<String>,
+    /// Menu id, label, enabled.
+    accounts: Vec<(String, String, bool)>,
+    auto: Option<String>,
+    update: Option<String>,
+    checking: bool,
+}
+
+fn tray_model(s: &Inner) -> TrayModel {
+    let now = now_ms();
+    let accounts = s.account_ids().into_iter().map(|id| {
+        let active = s.active().as_deref() == Some(id.as_str());
+        let usage = s.usage.get(&id).map(|u| {
+            let mut t = format!("   5h {}%", u.five_hour_now(now));
+            if let Some(w) = u.seven_day_now(now) {
+                t += &format!(" \u{00B7} wk {w}%");
             }
-            if s.settings.auto_switch_enabled {
-                let text = s.auto_status.clone().unwrap_or_else(|| format!("Auto-switch on at {}%", s.settings.auto_switch_threshold));
-                m.append(&MenuItem::with_id(app, "auto", text, false, None::<&str>)?)?;
-            }
-            m.append(&MenuItem::with_id(app, "accounts", "Manage Accounts...", true, None::<&str>)?)?;
-        }
-        m.append(&PredefinedMenuItem::separator(app)?)?;
-        if let Some(v) = &s.update.version {
-            m.append(&MenuItem::with_id(app, "update", format!("Install Relay {v}..."), !s.switching, None::<&str>)?)?;
+            t
+        }).unwrap_or_default();
+        let p = s.profile_of(&id);
+        let label = if active {
+            format!("\u{2713} {}{usage}", s.title_of(&id))
+        } else if p.map(|p| !p.needs_login()).unwrap_or(false) {
+            format!("     {}{usage}", s.title_of(&id))
         } else {
-            m.append(&MenuItem::with_id(app, "update-check", "Check for Updates", !s.update.checking, None::<&str>)?)?;
-        }
-        m.append(&MenuItem::with_id(app, "quit", "Quit Relay", true, None::<&str>)?)?;
-        Ok(m)
-    })();
-    if let Ok(menu) = menu {
-        let _ = tray.set_menu(Some(menu));
+            format!("     {} ({})", s.title_of(&id), if p.is_none() { "log in to save" } else { "log in again" })
+        };
+        (format!("acct:{id}"), label, !active)
+    }).collect();
+    TrayModel {
+        switching: s.switching.then(|| s.steps.last().cloned().unwrap_or_else(|| "starting".into())),
+        accounts,
+        auto: s.settings.auto_switch_enabled
+            .then(|| s.auto_status.clone().unwrap_or_else(|| format!("Auto-switch on at {}%", s.settings.auto_switch_threshold))),
+        update: s.update.version.clone(),
+        checking: s.update.checking,
     }
+}
+
+fn build_tray_menu(app: &AppHandle, m: &TrayModel) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(app, "open", "Open Relay", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "search", "Search Chats", true, None::<&str>)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(step) = &m.switching {
+        menu.append(&MenuItem::with_id(app, "status", format!("Switching: {step}"), false, None::<&str>)?)?;
+    } else {
+        menu.append(&MenuItem::with_id(app, "header", "Claude account", false, None::<&str>)?)?;
+        for (id, label, enabled) in &m.accounts {
+            menu.append(&MenuItem::with_id(app, id, label, *enabled, None::<&str>)?)?;
+        }
+        if let Some(text) = &m.auto {
+            menu.append(&MenuItem::with_id(app, "auto", text, false, None::<&str>)?)?;
+        }
+        menu.append(&MenuItem::with_id(app, "accounts", "Manage Accounts...", true, None::<&str>)?)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(v) = &m.update {
+        menu.append(&MenuItem::with_id(app, "update", format!("Install Relay {v}..."), m.switching.is_none(), None::<&str>)?)?;
+    } else {
+        menu.append(&MenuItem::with_id(app, "update-check", "Check for Updates", !m.checking, None::<&str>)?)?;
+    }
+    menu.append(&MenuItem::with_id(app, "quit", "Quit Relay", true, None::<&str>)?)?;
+    Ok(menu)
+}
+
+/// The menu last put on the tray, so an unchanged one is not built again.
+static LAST_TRAY: Mutex<Option<TrayModel>> = Mutex::new(None);
+
+/// Tauri builds menus on the main thread and, called from any other thread, waits for it. So the state is
+/// read first and the lock let go, and the main thread is asked to build the menu without waiting for it.
+/// Waiting while holding the lock froze Relay: the window's own requests take the same lock on the main
+/// thread.
+fn rebuild_tray(app: &AppHandle) {
+    let Some(shared) = app.try_state::<Shared>() else { return };
+    let model = tray_model(&lock(shared.inner()));
+    if LAST_TRAY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&model) {
+        return;
+    }
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(tray) = app2.tray_by_id("main") else { return };
+        if let Ok(menu) = build_tray_menu(&app2, &model) {
+            if tray.set_menu(Some(menu)).is_ok() {
+                *LAST_TRAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
+            }
+        }
+    });
 }
 
 fn on_menu(app: &AppHandle, id: &str) {
@@ -1186,11 +1237,49 @@ fn confirm_and_activate(app: &AppHandle, account: &str) {
 
 // MARK: App
 
+/// Relay's own log in its data folder: crashes and what it found at start, for finding out later what went
+/// wrong. Kept under about 1 MB; the one before is relay.old.log.
+fn log_line(paths: &Paths, text: &str) {
+    use std::io::Write;
+    let file = paths.data_dir.join("relay.log");
+    if std::fs::metadata(&file).map(|m| m.len() > 1 << 20).unwrap_or(false) {
+        let _ = std::fs::rename(&file, paths.data_dir.join("relay.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let _ = writeln!(f, "{} {text}", relay_core::util::fmt_date(now_ms()));
+    }
+}
+
+/// Run one round of background work; a panic in it is logged and the loop goes on.
+fn guarded(paths: &Paths, what: &str, f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        log_line(paths, &format!("{what} failed (see the panic above); trying again next round"));
+    }
+}
+
 pub fn run() {
     let paths = Paths::standard();
     let _ = paths.ensure_data_dirs();
+    {
+        let log_paths = paths.clone();
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            log_line(&log_paths, &format!("PANIC in thread {}: {info}", thread.name().unwrap_or("unnamed")));
+            default_hook(info);
+        }));
+    }
+    log_line(&paths, &format!(
+        "Relay {} starting on {}. Claude's folder: {} ({}, config.json {}). Chats: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        paths.claude_dir.display(),
+        if relay_core::paths::is_packaged_dir(&paths.claude_dir) { "packaged app" } else { "classic install" },
+        if paths.claude_config().exists() { "found" } else { "missing" },
+        paths.sessions_root.display(),
+    ));
     let settings = Settings::load(&paths);
-    let mut inner = Inner {
+    let inner = Inner {
         snapshot: scanner::scan(&paths),
         profiles: profiles::list(&paths),
         usage: HashMap::new(),
@@ -1214,7 +1303,13 @@ pub fn run() {
         settings,
         paths,
     };
-    inner.refresh();
+    log_line(&inner.paths, &format!(
+        "Found {} account(s), {} chat folder(s), {} saved login(s); signed in: {}",
+        inner.account_ids().len(),
+        inner.snapshot.folders.len(),
+        inner.profiles.len(),
+        inner.active().map(|a| short(&a).to_string()).unwrap_or_else(|| "none".into()),
+    ));
     let shared: Shared = Arc::new(Mutex::new(inner));
 
     tauri::Builder::default()
@@ -1256,16 +1351,19 @@ pub fn run() {
             // Every minute: keep logins fresh, read usage, let auto-switch act. RELAY_NO_BACKGROUND=1 turns
             // this off, for looking at the UI against real data without saving anything.
             if std::env::var_os("RELAY_NO_BACKGROUND").is_none() {
-                let (app1, shared1) = (handle.clone(), shared.clone());
+                let paths = lock(&shared).paths.clone();
+                let (app1, shared1, paths1) = (handle.clone(), shared.clone(), paths.clone());
                 thread::spawn(move || loop {
-                    maintain_profiles(&app1, &shared1);
-                    refresh_usage(&app1, &shared1, true);
-                    emit_state(&app1, false);
+                    guarded(&paths1, "Background refresh", || {
+                        maintain_profiles(&app1, &shared1);
+                        refresh_usage(&app1, &shared1, true);
+                        emit_state(&app1, false);
+                    });
                     thread::sleep(Duration::from_secs(60));
                 });
-                let (app2, shared2) = (handle.clone(), shared.clone());
+                let (app2, shared2, paths2) = (handle.clone(), shared.clone(), paths.clone());
                 thread::spawn(move || loop {
-                    start_indexing(&app2, &shared2);
+                    guarded(&paths2, "Indexing", || start_indexing(&app2, &shared2));
                     thread::sleep(Duration::from_secs(600));
                 });
                 // Updates: a minute after start, then every 6 hours, while the setting is on.

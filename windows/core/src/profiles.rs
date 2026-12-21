@@ -286,8 +286,8 @@ pub fn login_swap_dates(paths: &Paths) -> Vec<i64> {
     let mut out: Vec<i64> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.len() > 18 && SWAP_SUFFIXES.iter().any(|s| n[18..].starts_with(s)))
-        .filter_map(|n| crate::util::parse_stamp(&n[..17]))
+        .filter(|n| n.get(18..).map(|rest| SWAP_SUFFIXES.iter().any(|s| rest.starts_with(s))).unwrap_or(false))
+        .filter_map(|n| crate::util::parse_stamp(n.get(..17)?))
         .collect();
     out.sort();
     out

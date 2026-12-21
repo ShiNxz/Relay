@@ -1120,7 +1120,7 @@ function viewAccounts() {
     + '<p class="muted small">Don\'t use Log out inside Claude, and don\'t sign in to a saved account by hand: both end its saved login. The signed-in account\'s saved copy refreshes by itself.</p></div>'
     + '<div class="section-title"><h2>Accounts</h2><span class="grow"></span><button class="btn" data-action="add-account"' + (st.switching ? " disabled" : "")
     + ' title="For an account never used on this PC: reopens Claude signed out so you can log in to it">' + icon("plus") + "Add Another Account...</button></div>"
-    + '<div class="card acct-list">' + (st.accounts.length ? st.accounts.map(accountCard).join("") : '<div class="empty">No accounts found yet.</div>') + "</div>";
+    + '<div class="card acct-list">' + (st.accounts.length ? st.accounts.map(accountCard).join("") : '<div class="empty">No accounts found yet. Relay looked for Claude\'s data in <span dir="ltr">' + esc(st.paths.claude) + "</span>. Open Claude and sign in, then check again.</div>") + "</div>";
 
   if (st.switching || (S.stepsFor === "account" && S.steps.length)) {
     html += '<div class="section-title"><h2>' + (st.switching ? "Switching" : "Last switch") + '</h2></div><div class="card">' + '<div class="steps">' + stepsList(S.steps, st.switching) + "</div></div>";
@@ -1398,7 +1398,7 @@ async function reveal(path) {
 // ---------------------------------------------------------------- events and start
 
 async function start() {
-  await Promise.all([loadState(), loadSessions()]);
+  // The sections and a loading state show at once, before the first answer from Relay.
   renderNav();
   renderView();
   listen("relay://state", (ev) => refresh(!!(ev.payload && ev.payload.sessions)));
@@ -1414,6 +1414,7 @@ async function start() {
   });
   listen("relay://toast", (ev) => { if (ev.payload) toast(ev.payload); });
   listen("relay://navigate", (ev) => { if (typeof ev.payload === "string") go(ev.payload); });
+  await refresh(true);
 }
 
 start();

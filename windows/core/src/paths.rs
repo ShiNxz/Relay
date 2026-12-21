@@ -24,9 +24,63 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// %APPDATA%\Claude on Windows, ~/Library/Application Support/Claude on macOS, ~/.config/Claude on Linux.
+/// The folder the installed Claude app uses, found once and then kept, so every check agrees on it.
+/// ~/Library/Application Support/Claude on macOS, ~/.config/Claude on Linux. On Windows see
+/// `windows_claude_dirs`.
 pub fn default_claude_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(home).join("Claude")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let roaming = dirs::config_dir().unwrap_or_else(home).join("Claude");
+        if !cfg!(windows) {
+            return roaming;
+        }
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(dirs::data_local_dir);
+        pick_claude_dir(&windows_claude_dirs(&roaming, local.as_deref()), &roaming)
+    })
+    .clone()
+}
+
+/// Where Claude for Windows may keep its data, packaged (MSIX) installs first. The MSIX app (the current
+/// installer, the Store and WinGet) writes what would go to %APPDATA%\Claude to its own package folder,
+/// %LOCALAPPDATA%\Packages\Claude_<publisher>\LocalCache\Roaming\Claude. The older installer
+/// (%LOCALAPPDATA%\AnthropicClaude) uses %APPDATA%\Claude itself.
+pub fn windows_claude_dirs(roaming: &Path, local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(packages) = local_app_data.map(|l| l.join("Packages")) {
+        let mut pkgs: Vec<PathBuf> = fs::read_dir(&packages)
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        pkgs.retain(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("Claude_")).unwrap_or(false));
+        pkgs.sort();
+        for p in pkgs {
+            out.push(p.join("LocalCache").join("Roaming").join("Claude"));
+        }
+    }
+    out.push(roaming.to_path_buf());
+    out
+}
+
+/// The folder whose config.json Claude wrote last; Claude rewrites it on every sign-in and token refresh,
+/// so a leftover folder from an earlier install loses. With no config.json anywhere, the first folder that
+/// exists, else `fallback`.
+pub fn pick_claude_dir(candidates: &[PathBuf], fallback: &Path) -> PathBuf {
+    let newest = candidates
+        .iter()
+        .filter_map(|d| {
+            let m = fs::metadata(d.join("config.json")).ok()?;
+            Some((m.modified().ok().map(crate::util::to_ms).unwrap_or(0), d))
+        })
+        .max_by_key(|(t, _)| *t);
+    if let Some((_, d)) = newest {
+        return d.clone();
+    }
+    candidates.iter().find(|d| d.is_dir()).cloned().unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// True when `dir` is inside a packaged (MSIX) app's data folder.
+pub fn is_packaged_dir(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("LocalCache"))
+        && dir.to_string_lossy().to_ascii_lowercase().contains("packages")
 }
 
 fn default_log(claude_dir: &Path) -> PathBuf {
@@ -126,5 +180,63 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filetime::{set_file_mtime, FileTime};
+
+    fn temp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("relay-paths-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn config_at(dir: &Path, secs: i64) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("config.json"), "{}").unwrap();
+        set_file_mtime(dir.join("config.json"), FileTime::from_unix_time(secs, 0)).unwrap();
+    }
+
+    #[test]
+    fn packaged_install_is_found_and_preferred_when_newer() {
+        let base = temp();
+        let roaming = base.join("Roaming").join("Claude");
+        let local = base.join("Local");
+        fs::create_dir_all(local.join("Packages").join("Microsoft.Something_abc")).unwrap();
+        let pkg = local.join("Packages").join("Claude_pzs8sxrjxfjjc").join("LocalCache").join("Roaming").join("Claude");
+
+        // Only the classic folder: it wins.
+        config_at(&roaming, 1_000);
+        let dirs = windows_claude_dirs(&roaming, Some(&local));
+        assert_eq!(dirs.last(), Some(&roaming));
+        assert_eq!(pick_claude_dir(&dirs, &roaming), roaming);
+
+        // A packaged install whose config.json is newer wins over a leftover classic folder.
+        config_at(&pkg, 2_000);
+        let dirs = windows_claude_dirs(&roaming, Some(&local));
+        assert_eq!(dirs, vec![pkg.clone(), roaming.clone()], "only the Claude package, then the classic folder");
+        assert_eq!(pick_claude_dir(&dirs, &roaming), pkg);
+        assert!(is_packaged_dir(&pkg));
+        assert!(!is_packaged_dir(&roaming));
+
+        // The classic folder used more recently wins back.
+        config_at(&roaming, 3_000);
+        assert_eq!(pick_claude_dir(&dirs, &roaming), roaming);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn without_any_config_the_first_existing_folder_or_the_fallback() {
+        let base = temp();
+        let roaming = base.join("Roaming").join("Claude");
+        let local = base.join("Local");
+        assert_eq!(pick_claude_dir(&windows_claude_dirs(&roaming, Some(&local)), &roaming), roaming);
+        let pkg = local.join("Packages").join("Claude_x").join("LocalCache").join("Roaming").join("Claude");
+        fs::create_dir_all(&pkg).unwrap();
+        assert_eq!(pick_claude_dir(&windows_claude_dirs(&roaming, Some(&local)), &roaming), pkg);
+        fs::remove_dir_all(&base).unwrap();
     }
 }
