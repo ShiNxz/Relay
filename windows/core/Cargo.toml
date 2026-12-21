@@ -1,6 +1,6 @@
 [package]
 name = "relay-core"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 description = "Relay core: Claude desktop accounts, chats, usage and switching"
 license = "MIT"

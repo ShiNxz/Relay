@@ -53,7 +53,7 @@ Relay sits next to Claude in the menu bar (macOS) or the tray (Windows) and fixe
    - **macOS** (14 Sonoma or newer): open `Relay-<version>.dmg` and drag Relay to Applications. The build is not notarized yet, so the first time macOS refuses to open it: click **Done**, then **System Settings > Privacy & Security > Open Anyway**. Or run `xattr -dr com.apple.quarantine /Applications/Relay.app`.
    - **Windows** (10 or 11): run `Relay-<version>-windows-x64-setup.exe`. It installs for your user only. The installer is not code signed, so SmartScreen may warn: click **More info > Run anyway**.
 2. **Save your accounts.** Open **Accounts**. Click **Save** on the account Claude is signed in to, then **Log In and Save** on each other account and log in to it in Claude. Relay saves it by itself within a minute.
-3. **Switch** from the menu bar or tray icon, or with **Switch** in Accounts. Optionally turn on **Auto-switch** there. The icon's menu also shows the signed-in account's usage, how many of its chats are working right now, and how many were active in the last hour and today; open a working chat from there.
+3. **Switch** from the menu bar or tray icon, or with **Switch** in Accounts. Optionally turn on **Auto-switch** there. The panel it opens also shows the signed-in account's usage, how many of its chats are working right now, and how many were active in the last hour and today; open a working chat from there.
 
 Two things end a saved login, because Claude ends that session on the server: **Log out** inside Claude, and signing in to a saved account again by hand. So switch only with Relay. It keeps the signed-in account's saved copy fresh by itself.
 

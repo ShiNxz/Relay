@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "What the Relay window may do: its own commands plus events.",
-  "windows": ["main"],
+  "description": "What the Relay window and the tray panel may do: their own commands plus events.",
+  "windows": ["main", "tray"],
   "permissions": ["core:default"]
 }

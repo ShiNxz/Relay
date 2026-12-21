@@ -296,6 +296,11 @@ impl Inner {
             "platform": std::env::consts::OS,
             "claudeRunning": self.claude_running,
             "activeAccountId": self.active(),
+            "chatStats": self.chat_stats.as_ref().map(|c| json!({
+                "working": c.working.iter().map(|(id, title)| json!({ "sessionId": id, "title": title })).collect::<Vec<_>>(),
+                "lastHour": c.last_hour,
+                "today": c.today,
+            })),
             "switching": self.switching,
             "steps": self.steps,
             "accounts": ids.iter().map(|id| self.account_entry(id)).collect::<Vec<_>>(),
@@ -401,6 +406,56 @@ fn notify_if_away(app: &AppHandle, title: &str, text: &str, warning: bool) {
     }
 }
 
+const TRAY_WIDTH: f64 = 372.0;
+
+/// Where the tray icon was last clicked (physical pixels), to put the panel next to it.
+static TRAY_ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// When the panel last hid. A click on the icon right after it hid is the click that hid it.
+static TRAY_HIDDEN_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn hide_tray_panel(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("tray") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+            *TRAY_HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        }
+    }
+}
+
+/// Left click on the tray icon: open the panel next to it, or close it.
+fn toggle_tray_panel(app: &AppHandle, x: f64, y: f64) {
+    let Some(w) = app.get_webview_window("tray") else { return show_main(app) };
+    if w.is_visible().unwrap_or(false) {
+        return hide_tray_panel(app);
+    }
+    let just_hid = TRAY_HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed() < Duration::from_millis(300)).unwrap_or(false);
+    if just_hid {
+        return;
+    }
+    *TRAY_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+    place_tray_panel(app);
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = app.emit_to("tray", "relay://tray-shown", ());
+}
+
+/// Next to the tray icon, inside the screen's work area: above a bottom taskbar, below a top one, and
+/// clamped to the sides for one on the left or right.
+fn place_tray_panel(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("tray") else { return };
+    let Some((x, y)) = *TRAY_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let Ok(Some(m)) = app.monitor_from_point(x, y).or_else(|_| app.primary_monitor()) else { return };
+    let Ok(size) = w.outer_size() else { return };
+    let area = m.work_area();
+    let margin = (12.0 * m.scale_factor()) as i32;
+    let (left, top) = (area.position.x, area.position.y);
+    let (right, bottom) = (left + area.size.width as i32, top + area.size.height as i32);
+    let (pw, ph) = (size.width as i32, size.height as i32);
+    let px = (x as i32 - pw / 2).clamp(left + margin, (right - pw - margin).max(left + margin));
+    let py = if (y as i32) < top + (bottom - top) / 2 { top + margin } else { bottom - ph - margin };
+    let _ = w.set_position(tauri::PhysicalPosition::new(px, py.max(top)));
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -453,6 +508,25 @@ fn get_state(shared: State<Shared>) -> Value {
     let mut s = lock(&shared);
     s.claude_running = running;
     s.state()
+}
+
+// MARK: Commands: tray panel
+
+/// A button in the tray panel: the panel closes and the action runs like the tray menu's item of that id.
+#[tauri::command]
+fn tray_action(app: AppHandle, id: String) {
+    hide_tray_panel(&app);
+    if id != "hide" {
+        on_menu(&app, &id);
+    }
+}
+
+/// The panel's page measured itself: size the window to it and keep it next to the tray icon.
+#[tauri::command]
+fn tray_fit(app: AppHandle, height: f64) {
+    let Some(w) = app.get_webview_window("tray") else { return };
+    let _ = w.set_size(tauri::LogicalSize::new(TRAY_WIDTH, height.clamp(200.0, 900.0)));
+    place_tray_panel(&app);
 }
 
 #[tauri::command(async)]
@@ -1337,9 +1411,9 @@ fn rebuild_tray(app: &AppHandle) {
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "open" => show_main(app),
-        "search" | "accounts" => {
+        "search" | "accounts" | "sync" | "sessions" => {
             show_main(app);
-            let _ = app.emit("relay://navigate", if id == "search" { "search" } else { "accounts" });
+            let _ = app.emit_to("main", "relay://navigate", id);
         }
         "quit" => app.exit(0),
         "update" => {
@@ -1504,14 +1578,18 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state, list_sessions, preview_edits, preview_pull, preview_sync, preview_restore, discard_plan, apply_plan,
             open_chat, reveal, switch_account, log_in_and_save, add_account, save_login, rename_profile, forget_profile,
-            set_settings, search, index_now, cancel_index, list_backups, backup_now, check_update, install_update
+            set_settings, search, index_now, cancel_index, list_backups, backup_now, check_update, install_update,
+            tray_action, tray_fit
         ])
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Closing the window keeps Relay running in the tray.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // The tray panel closes when something else is clicked, like a menu.
+            WindowEvent::Focused(false) if window.label() == "tray" => hide_tray_panel(window.app_handle()),
+            _ => {}
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1523,8 +1601,17 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| on_menu(app, event.id.as_ref()))
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        show_main(tray.app_handle());
+                    match event {
+                        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } => {
+                            let p = rect.position.to_physical::<f64>(1.0);
+                            let s = rect.size.to_physical::<f64>(1.0);
+                            toggle_tray_panel(tray.app_handle(), p.x + s.width / 2.0, p.y + s.height / 2.0);
+                        }
+                        TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                            hide_tray_panel(tray.app_handle());
+                            show_main(tray.app_handle());
+                        }
+                        _ => {}
                     }
                 })
                 .build(app)?;

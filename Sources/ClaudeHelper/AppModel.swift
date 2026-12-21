@@ -126,6 +126,21 @@ final class AppModel {
         let title: String
     }
 
+    /// What the account's chats are doing, from their transcripts. nil without an account.
+    nonisolated static func chatStats(_ snap: Snapshot, account: String?, paths: HelperPaths) -> (ChatStats?, ChatActivity.Stats) {
+        guard let account else { return (nil, ChatActivity.Stats()) }
+        var chats: [String: SessionRecord] = [:]
+        for f in snap.folders where f.folder.accountId == account && !f.folder.isBackupCopy {
+            for s in f.sessions { if let c = s.cliSessionId { chats[c] = s } }
+        }
+        func recency(_ s: SessionRecord) -> Date { max(s.lastActivityAt ?? .distantPast, s.fileMTime) }
+        let activity = ChatActivity.stats(paths: paths, among: Set(chats.keys))
+        let stats = ChatStats(lastHour: activity.lastHour.count, today: activity.today.count,
+                              working: activity.working.compactMap { chats[$0] }.sorted { recency($0) > recency($1) }
+                                  .map { WorkingChat(id: $0.sessionId, title: $0.title) })
+        return (stats, activity)
+    }
+
     /// Open a chat from the menu's list of working chats.
     func openWorkingChat(_ c: WorkingChat) {
         if let r = snapshot?.folders.lazy.flatMap(\.sessions).first(where: { $0.sessionId == c.id }) {
@@ -269,16 +284,7 @@ final class AppModel {
             // account's chats are doing: for the menu, and so auto-switch can wait for chats that are mid-turn.
             // Terminal sessions are not stopped by a switch.
             let snap = SessionScanner.scan(paths: paths, cache: cache)
-            var chats: [String: SessionRecord] = [:]
-            for f in snap.folders where f.folder.accountId == active && !f.folder.isBackupCopy {
-                for s in f.sessions { if let c = s.cliSessionId { chats[c] = s } }
-            }
-            func recency(_ s: SessionRecord) -> Date { max(s.lastActivityAt ?? .distantPast, s.fileMTime) }
-            let activity = active == nil ? ChatActivity.Stats() : ChatActivity.stats(paths: paths, among: Set(chats.keys))
-            let stats = active == nil ? nil : ChatStats(
-                lastHour: activity.lastHour.count, today: activity.today.count,
-                working: activity.working.compactMap { chats[$0] }.sorted { recency($0) > recency($1) }
-                    .map { WorkingChat(id: $0.sessionId, title: $0.title) })
+            let (stats, activity) = Self.chatStats(snap, account: active, paths: paths)
             var fresh: Snapshot?
             var busy: Set<String> = []
             if current, let u = activeUsage, AutoSwitch.reason(u, threshold: threshold) != nil {

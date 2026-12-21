@@ -21,6 +21,12 @@ enum SelfCheck {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         saveMenuBarIcon(dir.appendingPathComponent("menubar-icon.png"))
         try? await Task.sleep(nanoseconds: 2_000_000_000)
+        if let snap = model.snapshot {
+            model.chatStats = AppModel.chatStats(snap, account: snap.activeAccountId, paths: model.paths).0
+        }
+        for dark in [false, true] {
+            await capturePanel(model: model, dark: dark, to: dir.appendingPathComponent("menu-panel-\(dark ? "dark" : "light").png"))
+        }
         for section in AppSection.allCases {
             model.section = section
             if section == .search {
@@ -99,6 +105,27 @@ enum SelfCheck {
         }
         NSGraphicsContext.restoreGraphicsState()
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+
+    /// The menu bar panel, drawn in a window of its own since the real one only shows while the menu is open.
+    @MainActor
+    static func capturePanel(model: AppModel, dark: Bool, to url: URL) async {
+        let host = NSHostingView(rootView: MenuPanel(preview: true).environment(model)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let size = host.fittingSize
+        let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = host.appearance
+        win.contentView = host
+        win.setFrameOrigin(NSPoint(x: -4000, y: 0))
+        win.orderFront(nil)
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        }
+        win.orderOut(nil)
     }
 
     @MainActor

@@ -239,6 +239,14 @@ function fig(percent, atLeast = false, limitReached = false) {
       platform: "windows",
       claudeRunning: db.claudeRunning,
       activeAccountId: db.active,
+      chatStats: db.active ? {
+        working: [
+          { sessionId: "s-mock-1", title: "Fix the login redirect loop" },
+          { sessionId: "s-mock-2", title: "Add dark mode to settings" },
+        ],
+        lastHour: 6,
+        today: 17,
+      } : null,
       switching: db.switching,
       steps: db.steps.slice(),
       accounts: accountEntries(),
@@ -555,6 +563,8 @@ function fig(percent, atLeast = false, limitReached = false) {
     discard_plan: ({ planId }) => { delete db.plans[planId]; return null; },
     apply_plan: applyPlan,
     open_chat: ({ sessionId }) => { console.log("[mock] open_chat", sessionId); return null; },
+    tray_action: ({ id }) => { console.log("[mock] tray_action", id); return null; },
+    tray_fit: ({ height }) => { console.log("[mock] tray_fit", height); return null; },
     reveal: ({ path }) => { console.log("[mock] reveal", path); return null; },
     switch_account: switchAccount,
     log_in_and_save: logInAndSave,
