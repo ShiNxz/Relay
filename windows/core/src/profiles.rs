@@ -96,7 +96,16 @@ fn unique_id(base: &str, paths: &Paths) -> String {
 }
 
 fn read_config(paths: &Paths) -> Result<(Vec<u8>, Map<String, Value>)> {
-    let data = fs::read(paths.claude_config()).map_err(|e| Error(format!("Could not read Claude's config.json: {e}")))?;
+    let data = fs::read(paths.claude_config()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error(format!(
+                "Relay could not find Claude's settings file (config.json) in {}. Open Claude and sign in once, then try again. Nothing was changed.",
+                paths.claude_dir.display()
+            ))
+        } else {
+            Error(format!("Could not read Claude's config.json: {e}"))
+        }
+    })?;
     match serde_json::from_slice::<Value>(&data) {
         Ok(Value::Object(m)) => Ok((data, m)),
         _ => err("Claude's config.json is not a JSON object."),
@@ -108,6 +117,7 @@ fn read_config(paths: &Paths) -> Result<(Vec<u8>, Map<String, Value>)> {
 /// Save Claude's current login under `name`. Re-saving the same account updates its profile.
 pub fn save_current(name: &str, paths: &Paths) -> Result<LoginProfile> {
     paths.ensure_data_dirs()?;
+    read_config(paths)?;
     let account = paths.active_account_id();
     if account.is_none() || !is_signed_in(paths) {
         return err("Claude does not look signed in. Log in first, then save.");
@@ -399,6 +409,8 @@ fn restore_files(profile: &LoginProfile, paths: &Paths, suffix: &str) -> Result<
 /// Reopen Claude signed out without logging out, so saved logins stay valid on the server.
 pub fn prepare_fresh_login(paths: &Paths, sync: Option<&[String]>, quit: QuitOptions, step: &mut dyn FnMut(&str)) -> Result<SwitchResult> {
     let mut result = SwitchResult::default();
+    // Before quitting Claude: without its config.json there is nothing to do.
+    read_config(paths)?;
     let mut quit_by_us = false;
     if paths.is_live_claude_dir() && claude_app::is_running() {
         step("Quitting Claude");
@@ -498,6 +510,7 @@ pub fn switch_to(
     if let Some(problem) = &target.problem {
         return err(format!("{}: {problem}", target.name));
     }
+    read_config(paths)?;
     let live = paths.is_live_claude_dir();
     let mut quit_by_us = false;
     if live && claude_app::is_running() {

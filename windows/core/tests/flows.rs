@@ -223,3 +223,19 @@ fn save_switch_rollback_and_carry() {
     assert!(e.0.contains("expired") && e.0.contains("Log In Again"));
     let _ = fs::remove_dir_all(&b);
 }
+
+#[test]
+fn missing_config_names_the_folder_and_changes_nothing() {
+    let b = base();
+    let paths = Paths::under(&b);
+    fs::create_dir_all(&paths.claude_dir).unwrap();
+    let quit = QuitOptions::default();
+    let e = profiles::prepare_fresh_login(&paths, None, quit, &mut |_| {}).unwrap_err().0;
+    assert!(e.contains("could not find Claude's settings file"), "{e}");
+    assert!(e.contains(&paths.claude_dir.display().to_string()), "{e}");
+    assert!(profiles::save_current("Work", &paths).unwrap_err().0.contains("could not find Claude's settings file"));
+    // Nothing was moved aside or backed up.
+    assert_eq!(fs::read_dir(paths.backups_dir()).map(|rd| rd.count()).unwrap_or(0), 0);
+    assert_eq!(fs::read_dir(&paths.claude_dir).unwrap().count(), 0);
+    fs::remove_dir_all(&b).unwrap();
+}

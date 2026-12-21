@@ -1,6 +1,6 @@
 [package]
 name = "relay"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Relay: use several Claude accounts on one computer"
 license = "MIT"
@@ -15,7 +15,7 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
-relay-core = { version = "0.5.1", path = "../core" }
+relay-core = { version = "0.5.2", path = "../core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

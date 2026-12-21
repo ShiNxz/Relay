@@ -24,71 +24,127 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The folder the installed Claude app uses, found once and then kept, so every check agrees on it.
-/// ~/Library/Application Support/Claude on macOS, ~/.config/Claude on Linux. On Windows see
-/// `windows_claude_dirs`.
-pub fn default_claude_dir() -> PathBuf {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let roaming = dirs::config_dir().unwrap_or_else(home).join("Claude");
-        if !cfg!(windows) {
-            return roaming;
-        }
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(dirs::data_local_dir);
-        pick_claude_dir(&windows_claude_dirs(&roaming, local.as_deref()), &roaming)
-    })
-    .clone()
+fn local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(dirs::data_local_dir)
 }
 
-/// Where Claude for Windows may keep its data, packaged (MSIX) installs first. The MSIX app (the current
-/// installer, the Store and WinGet) writes what would go to %APPDATA%\Claude to its own package folder,
-/// %LOCALAPPDATA%\Packages\Claude_<publisher>\LocalCache\Roaming\Claude. The older installer
-/// (%LOCALAPPDATA%\AnthropicClaude) uses %APPDATA%\Claude itself.
+fn roaming_claude_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(home).join("Claude")
+}
+
+/// The folder the installed Claude app uses: ~/Library/Application Support/Claude on macOS, ~/.config/Claude
+/// on Linux, and on Windows the best of `windows_claude_dirs`. Kept once found, and looked for again when its
+/// config.json is gone, because Claude moves its data on some updates.
+pub fn default_claude_dir() -> PathBuf {
+    if !cfg!(windows) {
+        return roaming_claude_dir();
+    }
+    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut cached = DIR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = cached.as_ref().filter(|d| d.join("config.json").is_file()) {
+        return d.clone();
+    }
+    let found = pick_claude_dir(&claude_dir_candidates(), &roaming_claude_dir());
+    *cached = Some(found.clone());
+    found
+}
+
+/// Every folder Relay considers for Claude's data on this system, best first.
+pub fn claude_dir_candidates() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        windows_claude_dirs(&roaming_claude_dir(), local_app_data().as_deref())
+    } else {
+        vec![roaming_claude_dir()]
+    }
+}
+
+fn subdirs_named(parent: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(parent)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
+    out.retain(|p| p.file_name().map(|n| keep(&n.to_string_lossy())).unwrap_or(false));
+    out.sort();
+    out
+}
+
+/// Where Claude for Windows may keep its data, newest layout first:
+/// - %LOCALAPPDATA%\Claude-Data\claude_<publisher>: the packaged app (the current installer, the Store and
+///   WinGet) since it moved its data out of the package;
+/// - %LOCALAPPDATA%\Packages\Claude_<publisher>\LocalCache\Roaming\Claude: the packaged app before that,
+///   where Windows redirected its %APPDATA%;
+/// - %APPDATA%\Claude: the older installer (%LOCALAPPDATA%\AnthropicClaude).
+///
+/// A folder Claude moved away from keeps only a `.user-data-left.<name>` marker.
 pub fn windows_claude_dirs(roaming: &Path, local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(packages) = local_app_data.map(|l| l.join("Packages")) {
-        let mut pkgs: Vec<PathBuf> = fs::read_dir(&packages)
-            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-            .unwrap_or_default();
-        pkgs.retain(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("Claude_")).unwrap_or(false));
-        pkgs.sort();
-        for p in pkgs {
-            out.push(p.join("LocalCache").join("Roaming").join("Claude"));
-        }
+    if let Some(local) = local_app_data {
+        out.extend(subdirs_named(&local.join("Claude-Data"), |n| n.to_ascii_lowercase().starts_with("claude_")));
+        out.extend(
+            subdirs_named(&local.join("Packages"), |n| n.starts_with("Claude_"))
+                .into_iter()
+                .map(|p| p.join("LocalCache").join("Roaming").join("Claude")),
+        );
     }
     out.push(roaming.to_path_buf());
     out
 }
 
-/// The folder whose config.json Claude wrote last; Claude rewrites it on every sign-in and token refresh,
-/// so a leftover folder from an earlier install loses. With no config.json anywhere, the first folder that
-/// exists, else `fallback`.
+/// True when Claude left a `.user-data-left.*` marker here after moving its data elsewhere.
+pub fn is_moved_out(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(".user-data-left")))
+        .unwrap_or(false)
+}
+
+/// The folder whose config.json Claude wrote last (Claude rewrites it on every sign-in and token refresh),
+/// the earlier candidate on a tie. Folders Claude moved away from never count. With no config.json
+/// anywhere, the first such folder that exists, else `fallback`.
 pub fn pick_claude_dir(candidates: &[PathBuf], fallback: &Path) -> PathBuf {
-    let newest = candidates
-        .iter()
-        .filter_map(|d| {
-            let m = fs::metadata(d.join("config.json")).ok()?;
-            Some((m.modified().ok().map(crate::util::to_ms).unwrap_or(0), d))
-        })
-        .max_by_key(|(t, _)| *t);
-    if let Some((_, d)) = newest {
+    let live: Vec<&PathBuf> = candidates.iter().filter(|d| !is_moved_out(d)).collect();
+    let mut best: Option<(i64, &PathBuf)> = None;
+    for d in &live {
+        let Ok(m) = fs::metadata(d.join("config.json")) else { continue };
+        let t = m.modified().ok().map(crate::util::to_ms).unwrap_or(0);
+        if best.map(|(bt, _)| t > bt).unwrap_or(true) {
+            best = Some((t, d));
+        }
+    }
+    if let Some((_, d)) = best {
         return d.clone();
     }
-    candidates.iter().find(|d| d.is_dir()).cloned().unwrap_or_else(|| fallback.to_path_buf())
+    live.iter().find(|d| d.is_dir()).map(|d| (*d).clone()).unwrap_or_else(|| fallback.to_path_buf())
 }
 
-/// True when `dir` is inside a packaged (MSIX) app's data folder.
+/// True when `dir` belongs to the packaged (MSIX) Claude: under %LOCALAPPDATA%\Claude-Data, or inside its
+/// package folder.
 pub fn is_packaged_dir(dir: &Path) -> bool {
-    dir.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("LocalCache"))
-        && dir.to_string_lossy().to_ascii_lowercase().contains("packages")
+    let has = |name: &str| dir.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(name));
+    has("Claude-Data") || (has("LocalCache") && has("Packages"))
 }
 
+/// Claude's main log. On Windows it was in <data>\logs; newer versions write %LOCALAPPDATA%\Claude\Logs.
+/// The one written last wins.
 fn default_log(claude_dir: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        home().join("Library/Logs/Claude/main.log")
-    } else {
-        claude_dir.join("logs").join("main.log")
+        return home().join("Library/Logs/Claude/main.log");
     }
+    let own = claude_dir.join("logs").join("main.log");
+    if !cfg!(windows) {
+        return own;
+    }
+    let mut candidates = vec![own.clone()];
+    if let Some(local) = local_app_data() {
+        candidates.push(local.join("Claude").join("Logs").join("main.log"));
+    }
+    let mut best: Option<(i64, PathBuf)> = None;
+    for p in candidates {
+        let Ok(m) = fs::metadata(&p) else { continue };
+        let t = m.modified().ok().map(crate::util::to_ms).unwrap_or(0);
+        if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+            best = Some((t, p));
+        }
+    }
+    best.map(|(_, p)| p).unwrap_or(own)
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
@@ -200,43 +256,84 @@ mod tests {
         set_file_mtime(dir.join("config.json"), FileTime::from_unix_time(secs, 0)).unwrap();
     }
 
-    #[test]
-    fn packaged_install_is_found_and_preferred_when_newer() {
+    /// What Claude leaves behind when it moves its data: the folder with only a marker in it.
+    fn moved_out(dir: &Path) {
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(".user-data-left.claude_pzs8sxrjxfjjc"), "").unwrap();
+    }
+
+    struct Layout {
+        base: PathBuf,
+        roaming: PathBuf,
+        local: PathBuf,
+        package: PathBuf,
+        data: PathBuf,
+    }
+
+    fn layout() -> Layout {
         let base = temp();
-        let roaming = base.join("Roaming").join("Claude");
         let local = base.join("Local");
         fs::create_dir_all(local.join("Packages").join("Microsoft.Something_abc")).unwrap();
-        let pkg = local.join("Packages").join("Claude_pzs8sxrjxfjjc").join("LocalCache").join("Roaming").join("Claude");
-
-        // Only the classic folder: it wins.
-        config_at(&roaming, 1_000);
-        let dirs = windows_claude_dirs(&roaming, Some(&local));
-        assert_eq!(dirs.last(), Some(&roaming));
-        assert_eq!(pick_claude_dir(&dirs, &roaming), roaming);
-
-        // A packaged install whose config.json is newer wins over a leftover classic folder.
-        config_at(&pkg, 2_000);
-        let dirs = windows_claude_dirs(&roaming, Some(&local));
-        assert_eq!(dirs, vec![pkg.clone(), roaming.clone()], "only the Claude package, then the classic folder");
-        assert_eq!(pick_claude_dir(&dirs, &roaming), pkg);
-        assert!(is_packaged_dir(&pkg));
-        assert!(!is_packaged_dir(&roaming));
-
-        // The classic folder used more recently wins back.
-        config_at(&roaming, 3_000);
-        assert_eq!(pick_claude_dir(&dirs, &roaming), roaming);
-        fs::remove_dir_all(&base).unwrap();
+        fs::create_dir_all(local.join("Packages").join("Claude_pzs8sxrjxfjjc")).unwrap();
+        Layout {
+            roaming: base.join("Roaming").join("Claude"),
+            package: local.join("Packages").join("Claude_pzs8sxrjxfjjc").join("LocalCache").join("Roaming").join("Claude"),
+            data: local.join("Claude-Data").join("claude_pzs8sxrjxfjjc"),
+            local,
+            base,
+        }
     }
 
     #[test]
-    fn without_any_config_the_first_existing_folder_or_the_fallback() {
-        let base = temp();
-        let roaming = base.join("Roaming").join("Claude");
-        let local = base.join("Local");
-        assert_eq!(pick_claude_dir(&windows_claude_dirs(&roaming, Some(&local)), &roaming), roaming);
-        let pkg = local.join("Packages").join("Claude_x").join("LocalCache").join("Roaming").join("Claude");
-        fs::create_dir_all(&pkg).unwrap();
-        assert_eq!(pick_claude_dir(&windows_claude_dirs(&roaming, Some(&local)), &roaming), pkg);
-        fs::remove_dir_all(&base).unwrap();
+    fn candidates_newest_layout_first() {
+        let l = layout();
+        fs::create_dir_all(&l.data).unwrap();
+        fs::write(l.local.join("Claude-Data").join("README.txt"), "").unwrap();
+        assert_eq!(windows_claude_dirs(&l.roaming, Some(&l.local)), vec![l.data.clone(), l.package.clone(), l.roaming.clone()]);
+        assert!(is_packaged_dir(&l.data));
+        assert!(is_packaged_dir(&l.package));
+        assert!(!is_packaged_dir(&l.roaming));
+        fs::remove_dir_all(&l.base).unwrap();
+    }
+
+    #[test]
+    fn the_newest_config_wins_and_moved_out_folders_never_do() {
+        let l = layout();
+        let dirs = || windows_claude_dirs(&l.roaming, Some(&l.local));
+
+        // Older installer only.
+        config_at(&l.roaming, 1_000);
+        assert_eq!(pick_claude_dir(&dirs(), &l.roaming), l.roaming);
+
+        // Packaged app in its package folder, written after the leftover classic folder.
+        config_at(&l.package, 2_000);
+        assert_eq!(pick_claude_dir(&dirs(), &l.roaming), l.package);
+
+        // Claude moved its data to Claude-Data and left markers behind, even next to a stale config.json.
+        config_at(&l.data, 1_500);
+        moved_out(&l.package);
+        config_at(&l.package, 9_000);
+        fs::write(l.package.join(".user-data-left.claude_pzs8sxrjxfjjc"), "").unwrap();
+        moved_out(&l.roaming);
+        assert_eq!(pick_claude_dir(&dirs(), &l.roaming), l.data);
+        fs::remove_dir_all(&l.base).unwrap();
+    }
+
+    #[test]
+    fn without_any_config_a_folder_that_was_not_moved_out() {
+        let l = layout();
+        let dirs = || windows_claude_dirs(&l.roaming, Some(&l.local));
+        // The bug this guards against: old folders with only a marker were picked, so config.json was missing.
+        moved_out(&l.package);
+        moved_out(&l.roaming);
+        fs::create_dir_all(&l.data).unwrap();
+        assert_eq!(pick_claude_dir(&dirs(), &l.roaming), l.data);
+        // Nothing usable at all: the fallback.
+        fs::remove_dir_all(&l.data).unwrap();
+        assert_eq!(pick_claude_dir(&dirs(), &l.roaming), l.roaming);
+        fs::remove_dir_all(&l.base).unwrap();
     }
 }

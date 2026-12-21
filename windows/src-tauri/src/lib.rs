@@ -131,7 +131,20 @@ fn lock(s: &Shared) -> std::sync::MutexGuard<'_, Inner> {
 // MARK: Labels and DTOs
 
 impl Inner {
+    /// Claude moves its data folder on some updates (and has none before its first start): follow it.
+    fn follow_claude_dir(&mut self) {
+        if self.paths.claude_config().exists() {
+            return;
+        }
+        let fresh = Paths::standard();
+        if fresh.claude_dir != self.paths.claude_dir {
+            log_line(&self.paths, &format!("Claude's folder is now {}", fresh.claude_dir.display()));
+            self.paths = fresh;
+        }
+    }
+
     fn refresh(&mut self) {
+        self.follow_claude_dir();
         self.snapshot = scanner::scan(&self.paths);
         self.profiles = profiles::list(&self.paths);
         self.claude_running = claude_app::is_running();
@@ -1278,6 +1291,19 @@ pub fn run() {
         if paths.claude_config().exists() { "found" } else { "missing" },
         paths.sessions_root.display(),
     ));
+    for d in relay_core::paths::claude_dir_candidates() {
+        let state = if !d.is_dir() {
+            "missing"
+        } else if relay_core::paths::is_moved_out(&d) {
+            "moved out"
+        } else if d.join("config.json").is_file() {
+            "has config.json"
+        } else {
+            "no config.json"
+        };
+        log_line(&paths, &format!("  looked at {}: {state}", d.display()));
+    }
+    log_line(&paths, &format!("  Claude's log: {}", paths.claude_log.display()));
     let settings = Settings::load(&paths);
     let inner = Inner {
         snapshot: scanner::scan(&paths),
@@ -1355,6 +1381,7 @@ pub fn run() {
                 let (app1, shared1, paths1) = (handle.clone(), shared.clone(), paths.clone());
                 thread::spawn(move || loop {
                     guarded(&paths1, "Background refresh", || {
+                        lock(&shared1).follow_claude_dir();
                         maintain_profiles(&app1, &shared1);
                         refresh_usage(&app1, &shared1, true);
                         emit_state(&app1, false);
