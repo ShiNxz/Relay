@@ -369,7 +369,9 @@ pub mod limit_hits {
             if t.is_dir() {
                 transcripts(&path, since, out);
             } else if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
-                let Ok(m) = e.metadata() else { continue };
+                // Asked of the file, not the folder listing: on Windows the listing keeps the old size and time
+                // while the file is open for writing.
+                let Ok(m) = fs::metadata(&path) else { continue };
                 if m.modified().map(crate::util::to_ms).unwrap_or(0) >= since {
                     out.push((path, m.len()));
                 }
@@ -639,7 +641,8 @@ pub mod activity {
                 if path.extension().map(|e| e != "jsonl").unwrap_or(true) {
                     continue;
                 }
-                let m = f.metadata().ok().and_then(|m| m.modified().ok()).map(crate::util::to_ms).unwrap_or(0);
+                // Asked of the file, not the folder listing, which on Windows lags while the file is open.
+                let m = crate::util::mtime_ms(&path);
                 if m >= since {
                     out.push((path.file_stem().unwrap().to_string_lossy().to_string(), path, m));
                 }

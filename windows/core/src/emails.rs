@@ -90,7 +90,8 @@ fn from_transcripts(paths: &Paths, limit: usize) -> HashMap<String, String> {
             if path.extension().map(|e| e != "jsonl").unwrap_or(true) {
                 continue;
             }
-            let Ok(m) = f.metadata() else { continue };
+            // Asked of the file, not the folder listing, which on Windows lags while the file is open.
+            let Ok(m) = fs::metadata(&path) else { continue };
             files.push((path, m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
         }
     }
