@@ -54,6 +54,8 @@ final class CancelFlag: @unchecked Sendable {
 final class AppModel {
     let paths = HelperPaths.standard()
     let updater = Updater()
+    /// Parsed chat files, so reading the chat lists again only parses the ones that changed.
+    let scanCache = ScanCache()
 
     var section: AppSection = .sessions
     var searchQuery = ""
@@ -109,6 +111,29 @@ final class AppModel {
     var usage: [String: AccountUsage] = [:]
     /// True when the signed-in account's usage was sampled after it signed in (not left over from before).
     var activeUsageIsCurrent = false
+    /// What the signed-in account's chats are doing, for the menu. Read with usage, every minute.
+    var chatStats: ChatStats?
+
+    struct ChatStats: Equatable {
+        var lastHour = 0
+        var today = 0
+        /// The chats working now, most recently active first.
+        var working: [WorkingChat] = []
+    }
+
+    struct WorkingChat: Equatable, Identifiable {
+        let id: String   // desktop session id
+        let title: String
+    }
+
+    /// Open a chat from the menu's list of working chats.
+    func openWorkingChat(_ c: WorkingChat) {
+        if let r = snapshot?.folders.lazy.flatMap(\.sessions).first(where: { $0.sessionId == c.id }) {
+            openInClaude(r)
+        } else if let url = URL(string: "claude://claude.ai/epitaxy/" + c.id) {
+            NSWorkspace.shared.open(url)
+        }
+    }
     var autoSwitchEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoSwitchEnabled, forKey: "autoSwitch.enabled")
@@ -211,7 +236,7 @@ final class AppModel {
             let list = LoginProfiles.list(paths: paths)
             onMainQueue {
                 if self.switching { return }
-                self.profiles = list
+                self.setProfiles(list)
                 if let r = refreshed, self.awaitingLogin == r.accountId || self.awaitingLogin == r.id {
                     self.awaitingLogin = nil
                     self.notify("Saved the login for \(self.email(forAccount: r.accountId) ?? r.name). You can switch to it from the menu bar now.",
@@ -232,29 +257,39 @@ final class AppModel {
         let paths = self.paths
         let threshold = autoSwitchThreshold
         let watchIdle = autoSwitchEnabled && autoSwitchWaitForIdle
+        let cache = scanCache
         DispatchQueue.global(qos: .utility).async {
             AccountHistory.noteCurrent(paths: paths)
             let events = PlanUsage.timelineEvents(paths: paths)
-            let usage = PlanUsage.accountUsage(samples: PlanUsage.readSamples(paths: paths), events: events)
+            let usage = PlanUsage.accountUsage(samples: PlanUsage.readSamples(paths: paths), events: events, hits: LimitHits.scan(paths: paths))
             let active = paths.activeAccountId()
             let activeUsage = active.flatMap { usage[$0] }
             let current = activeUsage.map { PlanUsage.isCurrent($0, events: events) } ?? false
-            // When a switch is due, read the chat lists again (the last scan can be hours old) and look for
-            // chats of the signed-in account that are mid-turn. Terminal sessions are not stopped by a switch.
+            // Read the chat lists again (cached, so only changed chats are parsed) and look at what the signed-in
+            // account's chats are doing: for the menu, and so auto-switch can wait for chats that are mid-turn.
+            // Terminal sessions are not stopped by a switch.
+            let snap = SessionScanner.scan(paths: paths, cache: cache)
+            var chats: [String: SessionRecord] = [:]
+            for f in snap.folders where f.folder.accountId == active && !f.folder.isBackupCopy {
+                for s in f.sessions { if let c = s.cliSessionId { chats[c] = s } }
+            }
+            func recency(_ s: SessionRecord) -> Date { max(s.lastActivityAt ?? .distantPast, s.fileMTime) }
+            let activity = active == nil ? ChatActivity.Stats() : ChatActivity.stats(paths: paths, among: Set(chats.keys))
+            let stats = active == nil ? nil : ChatStats(
+                lastHour: activity.lastHour.count, today: activity.today.count,
+                working: activity.working.compactMap { chats[$0] }.sorted { recency($0) > recency($1) }
+                    .map { WorkingChat(id: $0.sessionId, title: $0.title) })
             var fresh: Snapshot?
             var busy: Set<String> = []
             if current, let u = activeUsage, AutoSwitch.reason(u, threshold: threshold) != nil {
-                let snap = SessionScanner.scan(paths: paths)
                 fresh = snap
-                if watchIdle {
-                    let mine = Set(snap.folders.filter { $0.folder.accountId == active }.flatMap { $0.sessions.compactMap(\.cliSessionId) })
-                    busy = ChatActivity.busyTranscripts(paths: paths, among: mine)
-                }
+                if watchIdle { busy = activity.working }
             }
             onMainQueue {
                 self.usageWorkerActive = false
-                self.usage = usage
-                self.activeUsageIsCurrent = current
+                if usage != self.usage { self.usage = usage }
+                if current != self.activeUsageIsCurrent { self.activeUsageIsCurrent = current }
+                if stats != self.chatStats { self.chatStats = stats }
                 if let fresh { self.apply(fresh) }
                 self.evaluateAutoSwitch(busyChats: busy)
             }
@@ -289,8 +324,8 @@ final class AppModel {
     /// Called after each usage read. Switches when the signed-in account is at the threshold, Claude is running,
     /// nothing else is going on, and (if asked) no chat of the signed-in account is still working.
     func evaluateAutoSwitch(busyChats: Set<String>, now: Date = Date()) {
-        guard autoSwitchEnabled else { autoSwitchStatus = nil; return }
-        claudeRunning = ClaudeApp.isRunning()
+        guard autoSwitchEnabled else { if autoSwitchStatus != nil { autoSwitchStatus = nil }; return }
+        setClaudeRunning(ClaudeApp.isRunning())
         guard !switching, claudeRunning,
               let active = paths.activeAccountId(), let u = usage[active], activeUsageIsCurrent,
               let why = AutoSwitch.reason(u, threshold: autoSwitchThreshold, now: now) else {
@@ -350,17 +385,54 @@ final class AppModel {
 
     // MARK: Sessions
 
+    /// Read the chat lists, saved logins and whether Claude runs, now. Callers that go on to use the result
+    /// need this; everything else uses `refreshInBackground`.
     func refresh() {
-        apply(SessionScanner.scan(paths: paths))
-        profiles = LoginProfiles.list(paths: paths)
-        claudeRunning = ClaudeApp.isRunning()
+        apply(SessionScanner.scan(paths: paths, cache: scanCache))
+        setProfiles(LoginProfiles.list(paths: paths))
+        setClaudeRunning(ClaudeApp.isRunning())
     }
 
+    private var refreshing = false
+    private var refreshAgain = false
+
+    /// The same as `refresh`, read off the main thread, so the window stays responsive when it comes to the
+    /// front. Calls while one runs are folded into one more.
+    func refreshInBackground() {
+        if refreshing { refreshAgain = true; return }
+        refreshing = true
+        let paths = self.paths, cache = scanCache
+        DispatchQueue.global(qos: .userInitiated).async {
+            let snap = SessionScanner.scan(paths: paths, cache: cache)
+            let list = LoginProfiles.list(paths: paths)
+            onMainQueue {
+                self.apply(snap)
+                self.setProfiles(list)
+                self.setClaudeRunning(ClaudeApp.isRunning())
+                self.refreshing = false
+                if self.refreshAgain {
+                    self.refreshAgain = false
+                    self.refreshInBackground()
+                }
+            }
+        }
+    }
+
+    // Setting an observed property redraws whatever reads it, even to the same value; these skip that.
+    private func setProfiles(_ list: [LoginProfile]) { if list != profiles { profiles = list } }
+    private func setClaudeRunning(_ running: Bool) { if running != claudeRunning { claudeRunning = running } }
+
+    /// Bumped whenever the chat lists change, for views that keep work derived from them.
+    private(set) var snapshotVersion = 0
+
     func apply(_ snap: Snapshot) {
+        if let old = snapshot, old.sameContent(as: snap) { return }
         snapshot = snap
+        snapshotVersion += 1
         // Drop pending edits whose session vanished.
         let ids = Set(snap.allSessions.map(\.id))
-        pending = pending.filter { ids.contains($0.key) }
+        let kept = pending.filter { ids.contains($0.key) }
+        if kept.count != pending.count { pending = kept }
     }
 
     func email(forAccount id: String?) -> String? { id.flatMap { accountEmails[$0] } }
@@ -772,12 +844,22 @@ final class AppModel {
     // MARK: Index
 
     func loadIndexStats() {
-        accountEmails = TranscriptIndex.accountEmails(paths: paths)
+        accountEmails = AccountEmails.known(paths: paths)
+        learnEmails()
         guard let idx = try? TranscriptIndex(paths: paths, settings: indexSettings) else { return }
         let s = idx.stats()
         indexFiles = s.files
         indexMessages = s.messages
         indexLastRun = s.lastRun
+    }
+
+    /// Work out account emails from Claude Code's login and recent transcripts, without waiting for the index.
+    func learnEmails() {
+        let paths = self.paths
+        DispatchQueue.global(qos: .utility).async {
+            let emails = AccountEmails.learn(paths: paths)
+            onMainQueue { if emails != self.accountEmails { self.accountEmails = emails } }
+        }
     }
 
     private var indexWorkerActive = false
@@ -801,9 +883,9 @@ final class AppModel {
                 let idx = try TranscriptIndex(paths: paths, settings: settings)
                 try idx.update(progress: { p in onMainQueue { self.indexProgress = p } }, cancelled: { flag.isSet })
                 let s = idx.stats()
-                let emails = TranscriptIndex.accountEmails(paths: paths)
+                let emails = AccountEmails.learn(paths: paths)
                 onMainQueue {
-                    self.accountEmails = emails
+                    if emails != self.accountEmails { self.accountEmails = emails }
                     self.indexFiles = s.files
                     self.indexMessages = s.messages
                     self.indexLastRun = s.lastRun

@@ -1,6 +1,6 @@
 [package]
 name = "relay-core"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "Relay core: Claude desktop accounts, chats, usage and switching"
 license = "MIT"
@@ -19,6 +19,7 @@ chrono = "0.4.45"
 dirs = "7.0.0"
 filetime = "0.2.29"
 flate2 = "1.1.11"
+memchr = "2.8.3"
 regex = "1.13.1"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -1,5 +1,9 @@
 // Fake Tauri backend with made-up data, used only when the page is opened in a normal browser
 // (no window.__TAURI__). Lets the UI be previewed and screenshotted without Windows.
+/** A usage figure as the app sends it. */
+function fig(percent, atLeast = false, limitReached = false) {
+  return { percent, atLeast, limitReached, text: percent + "%" + (atLeast && !limitReached ? "+" : "") };
+}
 (function () {
   if (window.__TAURI__) return;
 
@@ -36,9 +40,9 @@
       [ACC.personal]: { id: "personal", name: "Personal", savedAt: now - 1.6 * D, sessionExpires: now + 26 * D, problem: null },
     },
     usage: {
-      [ACC.work]: { fiveHour: 42, fiveHourResetsAt: now + 2.3 * H, week: 61, weekResetsAt: now + 3.2 * D, sampledAt: now - 7 * M, current: true },
-      [ACC.personal]: { fiveHour: 0, fiveHourResetsAt: null, week: 18, weekResetsAt: now + 5 * D, sampledAt: now - 1.6 * D, current: false },
-      [ACC.side]: { fiveHour: 0, fiveHourResetsAt: null, week: 97, weekResetsAt: now + 1.2 * D, sampledAt: now - 20 * H, current: false },
+      [ACC.work]: { fiveHour: fig(42, true), fiveHourResetsAt: now + 2.3 * H, week: fig(61, true), hasWeek: true, weekResetsAt: now + 3.2 * D, sampledAt: now - 7 * M, current: true },
+      [ACC.personal]: { fiveHour: fig(0), fiveHourResetsAt: null, week: fig(18), hasWeek: true, weekResetsAt: now + 5 * D, sampledAt: now - 1.6 * D, current: false },
+      [ACC.side]: { fiveHour: fig(100, false, true), fiveHourResetsAt: now + 1.5 * H, week: fig(97), hasWeek: true, weekResetsAt: now + 1.2 * D, sampledAt: now - 20 * H, current: false },
     },
     autoSwitch: { enabled: true, threshold: 95, waitForIdle: true, forceQuit: true, status: null },
     switchSync: false,
@@ -216,11 +220,12 @@
   function nextAccountId() {
     const t = db.autoSwitch.threshold;
     const cands = accountEntries().filter((e) => !e.isActive && e.profile && !e.profile.needsLogin);
-    const ok = cands.filter((e) => !e.usage || ((e.usage.week || 0) < t && e.usage.fiveHour < t));
+    const pct = (f, unknown) => (f ? f.percent : unknown);
+    const ok = cands.filter((e) => !e.usage || (pct(e.usage.week, 0) < t && pct(e.usage.fiveHour, 0) < t));
     ok.sort((a, b) => {
       if (!a.usage !== !b.usage) return a.usage ? -1 : 1;
       if (!a.usage) return 0;
-      return (a.usage.week || 0) - (b.usage.week || 0) || a.usage.fiveHour - b.usage.fiveHour;
+      return pct(a.usage.week, 50) - pct(b.usage.week, 50) || pct(a.usage.fiveHour, 50) - pct(b.usage.fiveHour, 50);
     });
     return ok.length ? ok[0].id : null;
   }
@@ -432,7 +437,7 @@
       "Reopening Claude", "Checking that Claude accepted the login", "Done"], 550);
     db.active = accountId;
     db.switching = false;
-    db.usage[accountId] = Object.assign({}, db.usage[accountId] || { fiveHour: 0, week: 0, fiveHourResetsAt: null, weekResetsAt: null }, { sampledAt: Date.now(), current: true });
+    db.usage[accountId] = Object.assign({}, db.usage[accountId] || { fiveHour: fig(0), week: fig(0), hasWeek: true, fiveHourResetsAt: null, weekResetsAt: null }, { sampledAt: Date.now(), current: true });
     emit("relay://state", { sessions: true });
     return { switched: true, notes: ["Switched to " + p.name + "."], warnings: [] };
   }

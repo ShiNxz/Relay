@@ -30,6 +30,16 @@ enum SelfCheck {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             capture(dir.appendingPathComponent(section.rawValue.replacingOccurrences(of: " ", with: "-") + ".png"))
         }
+        let d = UserDefaults.standard
+        let layout = d.object(forKey: "sessions.layout"), folded = d.object(forKey: "sessions.collapsedProjects")
+        model.section = .sessions
+        d.set("projects", forKey: "sessions.layout")
+        d.set("", forKey: "sessions.collapsedProjects")
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        capture(dir.appendingPathComponent("sessions-by-project.png"))
+        d.set(layout, forKey: "sessions.layout")
+        d.set(folded, forKey: "sessions.collapsedProjects")
+        try? await Task.sleep(nanoseconds: 500_000_000)
         if let r = model.snapshot?.allSessions.first(where: { $0.isArchived && !$0.isStarred && !$0.folder.isBackupCopy }) {
             model.section = .sessions
             model.queue([r], archived: false)

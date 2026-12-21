@@ -1,7 +1,7 @@
 //! Where the Claude desktop app keeps its files, and where Relay keeps its own.
 //! Environment overrides point everything at a copy of the data for testing:
 //! CLAUDE_HELPER_SESSIONS_ROOT, CLAUDE_HELPER_CLAUDE_DIR, CLAUDE_HELPER_PROJECTS_ROOT,
-//! CLAUDE_HELPER_DATA_DIR, CLAUDE_HELPER_CLAUDE_LOG.
+//! CLAUDE_HELPER_DATA_DIR, CLAUDE_HELPER_CLAUDE_LOG, CLAUDE_HELPER_CLI_CONFIG.
 use crate::util::{restrict, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ pub struct Paths {
     pub data_dir: PathBuf,
     /// Claude's main log, read only for sign-in and sign-out lines.
     pub claude_log: PathBuf,
+    /// Claude Code's own settings (~/.claude.json), read only for the account and email it is logged in to.
+    pub cli_config: PathBuf,
 }
 
 fn home() -> PathBuf {
@@ -162,6 +164,9 @@ impl Paths {
             claude_log: env_path("CLAUDE_HELPER_CLAUDE_LOG").unwrap_or_else(|| default_log(&claude_dir)),
             data_dir: env_path("CLAUDE_HELPER_DATA_DIR").unwrap_or_else(|| dirs::config_dir().unwrap_or_else(home).join("Relay")),
             projects_root: projects,
+            cli_config: env_path("CLAUDE_HELPER_CLI_CONFIG").unwrap_or_else(|| {
+                env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(home).join(".claude.json")
+            }),
             claude_dir,
         }
     }
@@ -174,6 +179,7 @@ impl Paths {
             projects_root: base.join("projects"),
             data_dir: base.join("data"),
             claude_log: base.join("logs").join("main.log"),
+            cli_config: base.join("cli").join(".claude.json"),
         }
     }
 

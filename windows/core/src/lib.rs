@@ -3,6 +3,7 @@
 
 pub mod backups;
 pub mod claude_app;
+pub mod emails;
 pub mod executor;
 pub mod index;
 pub mod json_patch;

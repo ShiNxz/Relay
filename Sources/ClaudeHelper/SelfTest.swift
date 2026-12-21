@@ -95,6 +95,7 @@ enum SelfTest {
         let snap = SessionScanner.scan(paths: paths)
         check(snap.folders.count == 2 && snap.allSessions.count == 5, "scanner finds 2 folders and 5 session files")
         check(snap.allSessions.allSatisfy { $0.problems.isEmpty }, "fixtures pass the schema guard")
+        try scanCacheTests(paths, a)
 
         // Restore one archived chat
         let restore = Planner.plan(.edits([SessionEdit(folderId: "acct-a/org-1", sessionId: "local_s2", isArchived: false)]), paths: paths)
@@ -185,12 +186,126 @@ enum SelfTest {
         try copyTests(base)
         try await freshLoginMergeTest(base)
         updaterTests()
+        try projectGroupTests(base)
+        try emailTests(base)
         try pullTests(base)
         try await carryTest(base)
         try usageTests(base)
     }
 
     /// Update checks: version order and the Ed25519 signature every update must carry.
+    static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// Hits read from transcript lines, and only new lines read on the next scan.
+    static func limitHitTests(_ base: URL) throws {
+        let paths = HelperPaths(sessionsRoot: base.appendingPathComponent("lh-sessions"), claudeConfig: base.appendingPathComponent("lh/config.json"),
+                                projectsRoot: base.appendingPathComponent("lh-projects"), dataDir: base.appendingPathComponent("lh-data"))
+        let file = paths.projectsRoot.appendingPathComponent("-p/a.jsonl")
+        let now = Date()
+        let stamp = iso.string(from: now.addingTimeInterval(-600))
+        let reset = Int(now.addingTimeInterval(3600).timeIntervalSince1970)
+        let quota = #"{"type":"assistant","timestamp":"\#(stamp)","quotaLimits":{"status":"rejected","resetsAt":\#(reset),"rateLimitType":"five_hour"},"error":"rate_limit"}"#
+        let quoted = #"{"type":"user","timestamp":"\#(stamp)","message":{"content":"say \"status\":\"rejected\" here"}}"#
+        try write(#"{"type":"user","message":{"content":"hi"}}"# + "\n" + quota + "\n" + quota + "\n" + quoted + "\n", file)
+        let first = LimitHits.scan(paths: paths, now: now)
+        check(first.count == 1 && first[0].kind == LimitHit.fiveHour && Int(first[0].resetsAt.timeIntervalSince1970) == reset,
+              "limits: a refused reply's limit and reset time are read, repeats counted once, quoted text ignored")
+        let weekly = #"{"type":"assistant","timestamp":"\#(iso.string(from: now))","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":\#(reset + 86400),"rateLimitType":"seven_day"}}}"#
+        let h = try FileHandle(forWritingTo: file)
+        h.seekToEndOfFile()
+        h.write(Data((weekly + "\n" + #"{"type":"assistant","timestamp":"x","quotaLimits":{"status":"rej"#).utf8))
+        try h.close()
+        let second = LimitHits.scan(paths: paths, now: now)
+        check(second.count == 2 && second.last?.kind == LimitHit.sevenDay, "limits: the next scan reads the added lines and an API error's limit")
+        let h2 = try FileHandle(forWritingTo: file)
+        h2.seekToEndOfFile()
+        h2.write(Data((#"ected","resetsAt":\#(reset + 7200),"rateLimitType":"five_hour"}}"# + "\n").utf8))
+        try h2.close()
+        check(LimitHits.scan(paths: paths, now: now).count == 2, "limits: a line finished later is read whole once (bad timestamp skipped)")
+    }
+
+    static func emailTests(_ base: URL) throws {
+        let paths = HelperPaths(sessionsRoot: base.appendingPathComponent("em-sessions"), claudeConfig: base.appendingPathComponent("em/config.json"),
+                                projectsRoot: base.appendingPathComponent("em-projects"), dataDir: base.appendingPathComponent("em-data"))
+        let a = "11111111-1111-1111-1111-111111111111", b = "22222222-2222-2222-2222-222222222222", c = "33333333-3333-3333-3333-333333333333"
+        func transcript(_ name: String, account: String?, email: String?) throws {
+            var lines = [#"{"type":"queue-operation"}"#]
+            if let email { lines.append(##"{"type":"user","message":{"content":"# userEmail\nThe user's email address is \##(email). Use it only to identify the user."}}"##) }
+            if let account { lines.append(#"{"type":"attachment","attachment":{"type":"credential_org","organizationUuid":"99999999-9999-9999-9999-999999999999","accountUuid":"\#(account)"}}"#) }
+            lines.append(#"{"type":"user","message":{"content":"The user's email address is quoted@example.com in text"}}"#)
+            try write(lines.joined(separator: "\n") + "\n", paths.projectsRoot.appendingPathComponent("-p/\(name).jsonl"))
+        }
+        try transcript("t1", account: a, email: "first@example.com")
+        try transcript("t2", account: a, email: "first@example.com")
+        try transcript("t3", account: a, email: "second@example.com")
+        try transcript("t4", account: b, email: "second@example.com")
+        try transcript("t5", account: nil, email: "nobody@example.com")
+        try write(#"{"oauthAccount":{"accountUuid":"\#(c)","emailAddress":"cli@example.com"},"other":1}"#, paths.cliConfig)
+        let learned = AccountEmails.learn(paths: paths)
+        check(learned == [a: "first@example.com", b: "second@example.com", c: "cli@example.com"],
+              "emails: from transcript starts by votes, and from Claude Code's login")
+        try fm.removeItem(at: paths.projectsRoot)
+        try fm.removeItem(at: paths.cliConfig)
+        check(AccountEmails.known(paths: paths) == learned, "emails: kept after the transcripts are gone")
+        check(!AccountEmails.learn(paths: paths).values.contains("nobody@example.com"), "emails: a transcript without an account is no vote")
+    }
+
+    /// The window's cached scan must match a full read, and see every change to a file.
+    static func scanCacheTests(_ paths: HelperPaths, _ folder: URL) throws {
+        let cache = ScanCache()
+        let full = SessionScanner.scan(paths: paths)
+        let first = SessionScanner.scan(paths: paths, cache: cache)
+        check(first.sameContent(as: full), "scan cache: first cached scan matches a full scan")
+        check(SessionScanner.scan(paths: paths, cache: cache).sameContent(as: full), "scan cache: an unchanged folder reads the same")
+
+        let file = folder.appendingPathComponent("local_s1.json")
+        let original = try Data(contentsOf: file)
+        let mtime = try fm.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+        // Same size, same modification time: only the change time tells the edit apart.
+        try Data(String(decoding: original, as: UTF8.self).replacingOccurrences(of: "Shared newer", with: "Shared NEWER").utf8).write(to: file)
+        try fm.setAttributes([.modificationDate: mtime], ofItemAtPath: file.path)
+        let edited = SessionScanner.scan(paths: paths, cache: cache)
+        check(edited.allSessions.contains { $0.title == "Shared NEWER" }, "scan cache: an edit that keeps size and mtime is seen")
+        check(!edited.sameContent(as: full), "scan cache: changed content is not the same snapshot")
+
+        try write("{\"v\":1,\"archived\":[\"local_s1\"]}", folder.appendingPathComponent("archived-sessions.idx"))
+        check(SessionScanner.scan(paths: paths, cache: cache).allSessions.first { $0.id == "acct-a/org-1|local_s1" }?.inArchivedIndex == true,
+              "scan cache: archived list changes reach cached chats")
+
+        try original.write(to: file)
+        try write("{\"v\":1,\"archived\":[\"local_s2\"]}", folder.appendingPathComponent("archived-sessions.idx"))
+        check(SessionScanner.scan(paths: paths, cache: cache).sameContent(as: SessionScanner.scan(paths: paths)), "scan cache: back to the full scan after undoing")
+    }
+
+    static func projectGroupTests(_ base: URL) throws {
+        check(ProjectGroup.key(forCwd: "/Users/x/Projects/App/.claude/worktrees/fix-login") == "/Users/x/Projects/App",
+              "projects: a worktree chat belongs to its repo")
+        check(ProjectGroup.key(forCwd: "/Users/x/Projects/App/") == "/Users/x/Projects/App", "projects: trailing slash ignored")
+        check(ProjectGroup.key(forCwd: "") == ProjectGroup.noFolder, "projects: chats without a folder get their own group")
+        check(ProjectGroup.key(forCwd: "/Users/x/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-1")
+              == "/Users/x/Library/Application Support/Claude/scratch-workspaces", "projects: scratch workspaces go together")
+
+        let folder = SessionFolder(accountId: "acct", orgId: "org", url: base.appendingPathComponent("project-groups/acct/org"))
+        let now = Date().timeIntervalSince1970 * 1000
+        for (id, cwd, minutesAgo) in [("old", "/p/Old", 600.0), ("a1", "/p/A", 30), ("a2", "/p/A/.claude/worktrees/w", 5),
+                                      ("b1", "/q/One/App", 60), ("b2", "/r/Two/App", 120)] {
+            try write("{\"sessionId\":\"\(id)\",\"cliSessionId\":\"c-\(id)\",\"cwd\":\"\(cwd)\",\"title\":\"\(id)\","
+                      + "\"lastActivityAt\":\(Int(now - minutesAgo * 60_000))}", folder.url.appendingPathComponent("local_\(id).json"))
+        }
+        // The scanner keys chats by the sessionId inside the file.
+        let rows = SessionScanner.scanFolder(folder).sessions.map { r in
+            SessionRow(record: r, copies: [r], copyLabels: ["acct"], accountCount: 1, edit: nil, hasPending: false, inSignedIn: true, pullable: false)
+        }
+        let groups = ProjectGroup.groups(rows)
+        check(groups.map(\.id) == ["/p/A", "/q/One/App", "/r/Two/App", "/p/Old"], "projects: most recently active first")
+        check(groups.first?.rows.map(\.id) == ["a2", "a1"], "projects: chats in a project newest first")
+        check(groups.map(\.name) == ["A", "One/App", "Two/App", "Old"], "projects: same folder names show their parent")
+    }
+
     static func updaterTests() {
         check(Updater.isNewer("0.10.0", than: "0.9.9") && Updater.isNewer("v1.0", than: "0.9") && Updater.isNewer("0.4.1", than: "0.4"),
               "update: newer versions recognized")
@@ -282,14 +397,41 @@ enum SelfTest {
 
         // Five-hour window: reset by five hours after the window's first sample; weekly anchor from a drop.
         let x = [sample("org-x", 0, 0, 90), sample("org-x", 30, 10, 95), sample("org-x", 60, 20, 2), sample("org-x", 90, 40, 5)]
-        let u = PlanUsage.accountUsage(samples: x, events: [events[0]])["acct-x"]!
+        let later = t0.addingTimeInterval(90 * 60)
+        // Signed out two minutes after the last sample: nothing was used after it.
+        let out2 = [events[0], LoginEvent(date: later.addingTimeInterval(120), kind: .signedOut(from: nil))]
+        let u = PlanUsage.accountUsage(samples: x, events: out2, now: later.addingTimeInterval(86400))["acct-x"]!
         check(u.fiveHour == 40 && u.fiveHourResetsBy == t0.addingTimeInterval(30 * 60 + 5 * 3600), "usage: 5-hour reset bound from the window's first sample")
         check(u.weekAnchor == t0.addingTimeInterval(60 * 60), "usage: weekly reset found where the weekly figure dropped")
-        let later = t0.addingTimeInterval(90 * 60)
-        check(u.fiveHourNow(later.addingTimeInterval(60)) == 40 && u.fiveHourNow(later.addingTimeInterval(6 * 3600)) == 0, "usage: 5-hour use counts as 0 once its window passed")
-        check(u.sevenDayNow(later.addingTimeInterval(86400)) == 5 && u.sevenDayNow(t0.addingTimeInterval(60 * 60 + 7 * 86400 + 1)) == 0,
-              "usage: weekly use counts as 0 after the next weekly reset")
+        check(u.fiveHour(later.addingTimeInterval(60)) == UsageFigure(40) && u.fiveHour(later.addingTimeInterval(6 * 3600)) == UsageFigure(0),
+              "usage: 5-hour use as sampled while its window is open, 0 once it closed and nothing was used since")
+        check(u.sevenDay(later.addingTimeInterval(86400)) == UsageFigure(5) && u.sevenDay(t0.addingTimeInterval(60 * 60 + 7 * 86400 + 1)) == UsageFigure(0),
+              "usage: weekly use as sampled, 0 after the next weekly reset when nothing was used since")
         check(u.weekReset(later) == t0.addingTimeInterval(60 * 60 + 7 * 86400), "usage: next weekly reset is a week after the last one")
+
+        // Still signed in after the sample: the sample is a floor, and once its window closed the figure is not known.
+        let using = PlanUsage.accountUsage(samples: x, events: [events[0]], now: later.addingTimeInterval(4.5 * 3600))["acct-x"]!
+        check(using.fiveHour(later.addingTimeInterval(3600)) == UsageFigure(40, atLeast: true), "usage: used since the sample shows the figure as a floor")
+        check(using.fiveHour(later.addingTimeInterval(4.5 * 3600)) == nil, "usage: used after the 5-hour window closed is not known")
+        check(using.sevenDay(later.addingTimeInterval(3600))?.text == "5%+", "usage: weekly floor shown with a plus")
+        let usedEarlier = PlanUsage.accountUsage(samples: x, events: [events[0]], now: later.addingTimeInterval(3 * 3600))["acct-x"]!
+        check(usedEarlier.fiveHour(later.addingTimeInterval(4.5 * 3600)) == UsageFigure(0), "usage: used only inside the old window, 0 after it closed")
+        check(usedEarlier.fiveHour(later.addingTimeInterval(8 * 3600 + 60)) == UsageFigure(0), "usage: five hours without use is 0")
+
+        // Limits hit: 100% until their exact reset time, put on the account signed in at the time.
+        // acct-x is signed in until 10 minutes after the last sample.
+        let hits = [LimitHit(kind: LimitHit.fiveHour, at: later.addingTimeInterval(300), resetsAt: later.addingTimeInterval(2 * 3600)),
+                    LimitHit(kind: LimitHit.sevenDay, at: t0.addingTimeInterval(310 * 60), resetsAt: t0.addingTimeInterval(3 * 86400))]
+        let withHits = PlanUsage.accountUsage(samples: x, events: events, hits: hits, now: later.addingTimeInterval(3600))
+        let hx = withHits["acct-x"], hy = withHits["acct-y"]
+        check(hx?.fiveHour(later.addingTimeInterval(5400))?.limitReached == true && hx?.fiveHourReset(later.addingTimeInterval(5400)) == later.addingTimeInterval(2 * 3600),
+              "limits: a hit 5-hour limit is full until its reset time")
+        check(hx.map { AutoSwitch.reason($0, threshold: 95, now: later.addingTimeInterval(5400)) } == "it hit its 5-hour limit",
+              "limits: auto-switch sees a hit limit")
+        check(hy?.sevenDay(t0.addingTimeInterval(86400))?.limitReached == true && hy?.sampledAt == nil && hy?.weekReset(t0.addingTimeInterval(4 * 86400)) == t0.addingTimeInterval(10 * 86400),
+              "limits: a weekly hit goes to the account signed in then, and fixes its weekly reset time")
+        check(hy.map { PlanUsage.isCurrent($0, events: events, now: t0.addingTimeInterval(86400)) } == true, "limits: a hit that has not reset is current")
+        try limitHitTests(base)
 
         // Auto-switch: the signed-in account at the threshold, the least used other account picked.
         func acct(_ id: String, _ fh: Int, _ sd: Int) -> AutoSwitch.Candidate {
@@ -326,6 +468,12 @@ enum SelfTest {
         check(ChatActivity.busyTranscripts(paths: HelperPaths(sessionsRoot: base, claudeConfig: base.appendingPathComponent("x.json"), projectsRoot: base,
                                                                dataDir: base, claudeLog: base.appendingPathComponent("x.log")),
                                            among: ["b", "d", "zzz"]) == ["b"], "activity: only the given chats that are mid-turn")
+        let old = tdir.appendingPathComponent("d.jsonl")
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 3600)], ofItemAtPath: old.path)
+        let st = ChatActivity.stats(paths: HelperPaths(sessionsRoot: base, claudeConfig: base.appendingPathComponent("x.json"), projectsRoot: base,
+                                                       dataDir: base, claudeLog: base.appendingPathComponent("x.log")), among: ["b", "c", "d", "zzz"])
+        check(st.working == ["b", "c"] && st.lastHour == ["b", "c"] && st.today.isSuperset(of: ["b", "c"]) && !st.lastHour.contains("d"),
+              "activity: chats working now, and written to in the last hour and today")
 
         // Rotated logs are read too, and only new lines are parsed again.
         let logDir = base.appendingPathComponent("logs")

@@ -1,11 +1,12 @@
 //! `relay-cli`: read-only checks of Relay's core against the real (or an overridden) Claude folder.
 //!   relay-cli scan      account folders, chat counts, schema problems
 //!   relay-cli usage     each account's 5-hour and weekly use
+//!   relay-cli accounts  account folders with the email each belongs to
 //!   relay-cli pull <account/org> <local_id>   dry run of adding a chat to the signed-in account
 use relay_core::paths::Paths;
 use relay_core::plans::{self, PullItem, WriteIntent};
 use relay_core::util::{fmt_date, now_ms, short};
-use relay_core::{index, scanner, usage};
+use relay_core::{emails, scanner, usage};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,18 +21,33 @@ fn main() {
             }
         }
         Some("usage") => {
-            let emails = index::account_emails(&paths.index_db());
+            let emails = emails::learn(&paths);
             let events = usage::timeline_events(&paths);
             let samples = usage::read_samples(&paths);
-            println!("{} samples, {} matched, {} timeline events", samples.len(), usage::attribute(&samples, &events).len(), events.len());
             let now = now_ms();
-            let mut list: Vec<_> = usage::account_usage(&samples, &events).into_iter().collect();
+            let hits = usage::limit_hits::scan(&paths, now);
+            println!("{} samples, {} matched, {} timeline events, {} limit hits in the last 8 days",
+                samples.len(), usage::attribute(&samples, &events).len(), events.len(), hits.len());
+            let mut list: Vec<_> = usage::account_usage(&samples, &events, &hits, now).into_iter().collect();
             list.sort_by(|a, b| a.0.cmp(&b.0));
+            let when = |d: Option<i64>| d.map(fmt_date).unwrap_or_else(|| "-".into());
+            let fig = |f: Option<usage::UsageFigure>| match f {
+                Some(f) if f.limit_reached => "100% (limit reached)".to_string(),
+                Some(f) => f.text(),
+                None => "not known".into(),
+            };
             for (id, u) in list {
-                let when = |d: Option<i64>| d.map(fmt_date).unwrap_or_else(|| "-".into());
-                println!("{}  org {}  sampled {}", emails.get(&id).cloned().unwrap_or_else(|| short(&id).to_string()), short(&u.org), fmt_date(u.sampled_at));
-                println!("  5-hour {}% then, {}% now, resets by {}", u.five_hour, u.five_hour_now(now), when(u.five_hour_reset(now)));
-                println!("  week   {:?}% then, {:?}% now, resets by {}", u.seven_day, u.seven_day_now(now), when(u.week_reset(now)));
+                println!("{}  org {}  sampled {}  last signed in {}", emails.get(&id).cloned().unwrap_or_else(|| short(&id).to_string()),
+                    u.org.as_deref().map(short).unwrap_or("-"), when(u.sampled_at), when(u.last_used));
+                println!("  5-hour {}% then, {} now, resets by {}", u.five_hour, fig(u.five_hour_now(now)), when(u.five_hour_reset(now)));
+                println!("  week   {:?}% then, {} now, resets by {}", u.seven_day, fig(u.seven_day_now(now)), when(u.week_reset(now)));
+            }
+        }
+        Some("accounts") => {
+            let emails = emails::learn(&paths);
+            let snap = scanner::scan(&paths);
+            for f in &snap.folders {
+                println!("{}  {}", f.folder.id(), emails.get(&f.folder.account_id).map(String::as_str).unwrap_or("(email unknown)"));
             }
         }
         Some("pull") if args.len() >= 3 => {
@@ -49,7 +65,7 @@ fn main() {
             println!("dry run, nothing written");
         }
         _ => {
-            eprintln!("usage: relay-cli scan | usage | pull <account/org> <local_id>");
+            eprintln!("usage: relay-cli scan | usage | accounts | pull <account/org> <local_id>");
             std::process::exit(2);
         }
     }

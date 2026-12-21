@@ -328,6 +328,7 @@ details.menu > summary::-webkit-details-marker { display: none; }
 .meter .m-bar > div { height: 100%; border-radius: 3px; }
 .meter .m-pct { font-variant-numeric: tabular-nums; min-width: 32px; font-weight: 600; }
 .meter .m-detail { color: var(--text-3); }
+.meter .m-detail.warn { color: var(--red); }
 .fill-green { background: var(--green-dot); }
 .fill-orange { background: #e8912c; }
 .fill-red { background: #d64534; }

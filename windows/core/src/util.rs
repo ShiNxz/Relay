@@ -130,6 +130,12 @@ pub fn fmt_date(ms: i64) -> String {
     local(ms).format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// Local midnight at the start of the day `ms` falls on.
+pub fn local_midnight(ms: i64) -> i64 {
+    local(ms).date_naive().and_hms_opt(0, 0, 0).and_then(|d| d.and_local_timezone(Local).earliest())
+        .map(|d| d.timestamp_millis()).unwrap_or(ms - 86_400_000)
+}
+
 pub fn local(ms: i64) -> chrono::DateTime<Local> {
     Local.timestamp_millis_opt(ms).single().unwrap_or_else(|| Local.timestamp_millis_opt(0).unwrap())
 }

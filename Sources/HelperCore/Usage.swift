@@ -1,9 +1,10 @@
 import Foundation
 
 /// Plan usage as Claude itself records it in `plan-usage-history.json`: the percent used of the five-hour and
-/// the weekly limit, per organization, sampled about every 30 minutes while Claude runs. The helper only reads
-/// this file. A sample names an organization, not an account, so the helper works out the account from the
-/// sign-in lines in Claude's log: the account that was signed in when the sample was taken.
+/// the weekly limit, per organization, sampled when Claude starts (and every 30 minutes for a day after its usage
+/// view was opened). The helper only reads this file. A sample names an organization, not an account, so the
+/// helper works out the account from the sign-in lines in Claude's log: the account that was signed in when the
+/// sample was taken.
 public struct UsageSample: Sendable, Hashable {
     public let org: String
     public let date: Date
@@ -19,22 +20,47 @@ public struct UsageSample: Sendable, Hashable {
     }
 }
 
-/// The latest known usage of one account, and what it is most likely now.
+/// A percent of one limit, as far as it is known now. `atLeast` when the account was used after the figure was
+/// read, so the real figure may be higher.
+public struct UsageFigure: Sendable, Hashable {
+    public let percent: Int
+    public let atLeast: Bool
+    public let limitReached: Bool
+
+    public init(_ percent: Int, atLeast: Bool = false, limitReached: Bool = false) {
+        self.percent = percent
+        self.atLeast = atLeast
+        self.limitReached = limitReached
+    }
+
+    /// "42%", "42%+" or "100%".
+    public var text: String { "\(percent)%" + (atLeast && !limitReached ? "+" : "") }
+}
+
+/// What is known about one account's use of its limits: Claude's latest usage sample, the limits it hit, and
+/// when the account was last signed in.
 public struct AccountUsage: Sendable, Hashable {
     public let accountId: String
-    public let org: String
-    public let sampledAt: Date
+    /// The organization of the latest sample; nil when only limit hits are known.
+    public let org: String?
+    public let sampledAt: Date?
     /// Percent of the five-hour limit used when sampled (0 when no window was open).
     public let fiveHour: Int
     public let sevenDay: Int?
     /// Latest time the five-hour window that was open at `sampledAt` can end, when the samples show when it began.
     public let fiveHourResetsBy: Date?
-    /// A time the weekly limit reset at or before, learned from a drop in the weekly figure. Weekly limits reset
-    /// at the same time every week, so later resets are this plus whole weeks.
+    /// A time the weekly limit reset at: exact from a hit weekly limit, otherwise learned from a drop in the weekly
+    /// figure. Weekly limits reset at the same time every week, so later resets are this plus whole weeks.
     public let weekAnchor: Date?
+    /// Reset time of the latest five-hour and weekly limit the account hit.
+    public let fiveHourHitResets: Date?
+    public let weekHitResets: Date?
+    /// When the account was last signed in: now while it is, nil when the records do not say.
+    public let lastUsed: Date?
 
-    public init(accountId: String, org: String, sampledAt: Date, fiveHour: Int, sevenDay: Int?,
-                fiveHourResetsBy: Date?, weekAnchor: Date?) {
+    public init(accountId: String, org: String?, sampledAt: Date?, fiveHour: Int, sevenDay: Int?,
+                fiveHourResetsBy: Date?, weekAnchor: Date?, fiveHourHitResets: Date? = nil, weekHitResets: Date? = nil,
+                lastUsed: Date? = nil) {
         self.accountId = accountId
         self.org = org
         self.sampledAt = sampledAt
@@ -42,50 +68,208 @@ public struct AccountUsage: Sendable, Hashable {
         self.sevenDay = sevenDay
         self.fiveHourResetsBy = fiveHourResetsBy
         self.weekAnchor = weekAnchor
+        self.fiveHourHitResets = fiveHourHitResets
+        self.weekHitResets = weekHitResets
+        self.lastUsed = lastUsed
     }
 
     static let week: TimeInterval = 7 * 86400
     static let fiveHours: TimeInterval = 5 * 3600
+    /// Signed in this long after a reading still counts as not used since.
+    static let grace: TimeInterval = 5 * 60
 
     /// When the five-hour window seen in the sample ends at the latest.
     public var fiveHourWindowEnd: Date? {
-        guard fiveHour > 0 else { return nil }
+        guard let sampledAt, fiveHour > 0 else { return nil }
         let cap = sampledAt.addingTimeInterval(Self.fiveHours)
         return fiveHourResetsBy.map { min($0, cap) } ?? cap
     }
 
-    /// First estimated weekly reset after `date`.
+    func usedAfter(_ date: Date) -> Bool { lastUsed.map { $0 > date.addingTimeInterval(Self.grace) } ?? false }
+
+    /// First weekly reset after `date`.
     public func weekReset(after date: Date) -> Date? {
         guard let a = weekAnchor else { return nil }
         let k = (date.timeIntervalSince(a) / Self.week).rounded(.down) + 1
-        return a.addingTimeInterval(max(1, k) * Self.week)
+        return a.addingTimeInterval(k * Self.week)
     }
 
-    /// Five-hour usage now: 0 once the window seen in the sample has surely ended.
-    public func fiveHourNow(_ now: Date = Date()) -> Int {
-        guard let end = fiveHourWindowEnd else { return 0 }
-        return now >= end ? 0 : fiveHour
+    /// Five-hour use now: 100 until a hit limit resets; the sampled figure while its window is open; 0 when nothing
+    /// was used for five hours. nil when it is not known (used since the sample, after its window closed).
+    public func fiveHour(_ now: Date = Date()) -> UsageFigure? {
+        if let r = fiveHourHitResets, r > now { return UsageFigure(100, limitReached: true) }
+        if let lastUsed, now.timeIntervalSince(lastUsed) >= Self.fiveHours { return UsageFigure(0) }
+        guard let sampledAt else { return nil }
+        if let end = fiveHourWindowEnd, end > now { return UsageFigure(fiveHour, atLeast: usedAfter(sampledAt)) }
+        // No window open at the sample, or it closed since: 0 only if the account was not used after that.
+        let basis = max(sampledAt, fiveHourWindowEnd ?? sampledAt, fiveHourHitResets ?? .distantPast)
+        return usedAfter(basis) ? nil : UsageFigure(0)
     }
 
-    /// The latest time the open five-hour window resets, while it is still open.
+    /// Weekly use now: 100 until a hit weekly limit resets; the sampled figure until the next weekly reset (higher
+    /// if the account was used since); 0 after a reset when the account was not used since. nil when not known.
+    public func sevenDay(_ now: Date = Date()) -> UsageFigure? {
+        if let r = weekHitResets, r > now { return UsageFigure(100, limitReached: true) }
+        guard let sampledAt, let s = sevenDay else {
+            // A hit that reset, and no use since: a fresh week.
+            if let r = weekHitResets, !usedAfter(r) { return UsageFigure(0) }
+            return nil
+        }
+        let reset = weekReset(after: sampledAt) ?? sampledAt.addingTimeInterval(Self.week)
+        if reset <= now { return usedAfter(reset) ? nil : UsageFigure(0) }
+        return UsageFigure(s, atLeast: usedAfter(sampledAt))
+    }
+
+    /// When the five-hour limit resets: a hit limit's exact time, or the latest end of the sampled window.
     public func fiveHourReset(_ now: Date = Date()) -> Date? {
+        if let r = fiveHourHitResets, r > now { return r }
         guard let end = fiveHourWindowEnd, end > now else { return nil }
         return end
     }
 
-    /// Weekly usage now: 0 once a week passed since the sample or the estimated weekly reset passed.
-    public func sevenDayNow(_ now: Date = Date()) -> Int? {
-        guard let s = sevenDay else { return nil }
-        if now.timeIntervalSince(sampledAt) >= Self.week { return 0 }
-        if let r = weekReset(after: sampledAt), r <= now { return 0 }
-        return s
+    /// The next weekly reset after now: a hit limit's exact time, or the estimate from the anchor.
+    public func weekReset(_ now: Date = Date()) -> Date? {
+        if let r = weekHitResets, r > now { return r }
+        return weekReset(after: now)
     }
 
-    /// The next estimated weekly reset after now.
-    public func weekReset(_ now: Date = Date()) -> Date? { weekReset(after: now) }
+    /// True while a hit limit has not reset.
+    public func limitReached(_ now: Date = Date()) -> Bool {
+        (fiveHourHitResets.map { $0 > now } ?? false) || (weekHitResets.map { $0 > now } ?? false)
+    }
+}
 
-    /// Highest of the two limits now, what auto-switch compares with its threshold.
-    public func peakNow(_ now: Date = Date()) -> Int { max(fiveHourNow(now), sevenDayNow(now) ?? 0) }
+/// A limit Claude refused a reply for. Claude Code writes the limit and its exact reset time into the
+/// transcript (`quotaLimits`, or `rate_limit_info` in an API error). It belongs to the account signed in then.
+public struct LimitHit: Codable, Hashable, Sendable {
+    public static let fiveHour = "five_hour", sevenDay = "seven_day"
+    public let kind: String
+    public let at: Date
+    public let resetsAt: Date
+
+    public init(kind: String, at: Date, resetsAt: Date) {
+        self.kind = kind
+        self.at = at
+        self.resetsAt = resetsAt
+    }
+}
+
+public enum LimitHits {
+    struct State: Codable {
+        var offsets: [String: UInt64] = [:]
+        var hits: [LimitHit] = []
+    }
+
+    static func url(_ paths: HelperPaths) -> URL { paths.dataDir.appendingPathComponent("limit-hits.json") }
+    static let lock = NSLock()
+    static let marker = ByteMarker("\"status\":\"rejected\"")
+    static let horizon: TimeInterval = 8 * 86400
+
+    /// Limits hit in the last 8 days, from transcripts changed in that time. Only what was added to a transcript
+    /// since the last call is read; where each one was read up to is kept in ClaudeHelper/limit-hits.json.
+    public static func scan(paths: HelperPaths, now: Date = Date()) -> [LimitHit] {
+        lock.lock()
+        defer { lock.unlock() }
+        var st = (try? Data(contentsOf: url(paths))).flatMap { try? LoginProfiles.jsonDecoder.decode(State.self, from: $0) } ?? State()
+        let since = now.addingTimeInterval(-horizon)
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        var seen = Set<String>()
+        var changed = false
+        let en = FileManager.default.enumerator(at: paths.projectsRoot, includingPropertiesForKeys: keys)
+        while let url = en?.nextObject() as? URL {
+            guard url.pathExtension == "jsonl", let v = try? url.resourceValues(forKeys: Set(keys)),
+                  let m = v.contentModificationDate, m >= since, let size = v.fileSize.map(UInt64.init) else { continue }
+            let path = url.path
+            seen.insert(path)
+            var offset = st.offsets[path] ?? 0
+            if size < offset { offset = 0 }   // replaced or cut short: read it again
+            guard size > offset else { continue }
+            let (hits, end) = read(url, from: offset)
+            for h in hits where !st.hits.contains(where: { $0.kind == h.kind && $0.resetsAt == h.resetsAt && abs($0.at.timeIntervalSince(h.at)) < 600 }) {
+                st.hits.append(h)
+            }
+            st.offsets[path] = end
+            changed = true
+        }
+        let before = st.offsets.count
+        st.offsets = st.offsets.filter { seen.contains($0.key) }
+        st.hits = st.hits.filter { $0.resetsAt > since }.sorted { $0.at < $1.at }
+        if changed || st.offsets.count != before {
+            try? paths.ensureDataDirs()
+            if let data = try? LoginProfiles.jsonEncoder.encode(st) { try? LoginProfiles.writePrivate(data, to: url(paths)) }
+        }
+        return st.hits
+    }
+
+    /// Hits in a transcript after `offset`, and the offset after its last complete line.
+    static func read(_ url: URL, from offset: UInt64) -> ([LimitHit], UInt64) {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return ([], offset) }
+        defer { try? fh.close() }
+        try? fh.seek(toOffset: offset)
+        var hits: [LimitHit] = []
+        var carry = Data()
+        var read: UInt64 = 0
+        var skippingLongLine = false
+        while let chunk = try? fh.read(upToCount: 8 << 20), !chunk.isEmpty {
+            read += UInt64(chunk.count)
+            var buf = carry
+            buf.append(chunk)
+            guard let lastNL = buf.lastIndex(of: UInt8(ascii: "\n")) else {
+                // One line longer than the chunks so far. Quota lines are short, so a long one is skipped.
+                if buf.count > 64 << 20 { skippingLongLine = true; carry = Data() } else { carry = buf }
+                continue
+            }
+            let lines = buf[buf.startIndex...lastNL]
+            if skippingLongLine, let firstNL = lines.firstIndex(of: UInt8(ascii: "\n")) {
+                hits += scanLines(lines[(firstNL + 1)...])
+                skippingLongLine = false
+            } else {
+                hits += scanLines(lines)
+            }
+            carry = Data(buf[(lastNL + 1)...])
+        }
+        // A last line without its newline is still being written; it is read again next time.
+        return (hits, offset + read - UInt64(carry.count))
+    }
+
+    static func scanLines(_ data: Data) -> [LimitHit] {
+        var out: [LimitHit] = []
+        data.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+            guard let base = p.baseAddress else { return }
+            var from = 0
+            var lastLineStart = -1
+            while from < p.count, let at = marker.find(in: base, count: p.count, from: from) {
+                var start = at
+                while start > 0, p[start - 1] != UInt8(ascii: "\n") { start -= 1 }
+                var end = at
+                while end < p.count, p[end] != UInt8(ascii: "\n") { end += 1 }
+                from = end
+                guard start != lastLineStart else { continue }
+                lastLineStart = start
+                if let h = hit(Data(bytes: base + start, count: end - start)) { out.append(h) }
+            }
+        }
+        return out
+    }
+
+    nonisolated(unsafe) static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// The hit a transcript line records, if it is one.
+    static func hit(_ line: Data) -> LimitHit? {
+        guard let d = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        let info = (d["quotaLimits"] as? [String: Any]) ?? ((d["apiErrorParams"] as? [String: Any])?["rate_limit_info"] as? [String: Any])
+        guard let q = info, q["status"] as? String == "rejected", let kind = q["rateLimitType"] as? String,
+              kind == LimitHit.fiveHour || kind == LimitHit.sevenDay,
+              let r = (q["resetsAt"] as? NSNumber)?.doubleValue, r > 0,
+              let ts = d["timestamp"] as? String else { return nil }
+        let at = iso.date(from: ts) ?? ISO8601DateFormatter().date(from: ts)
+        guard let at else { return nil }
+        return LimitHit(kind: kind, at: at, resetsAt: Date(timeIntervalSince1970: r > 1e11 ? r / 1000 : r))
+    }
 }
 
 public enum PlanUsage {
@@ -134,6 +318,13 @@ public enum PlanUsage {
         func lastSignIn(of account: String) -> Date? {
             events.last { if case .signedIn(let a, _) = $0.kind { return a == account } else { return false } }?.date
         }
+
+        /// When the account was last signed in: `now` while it still is, else when its latest session ended.
+        func lastUsed(of account: String, now: Date) -> Date? {
+            guard let i = events.lastIndex(where: { if case .signedIn(let a, _) = $0.kind { return a == account } else { return false } })
+            else { return nil }
+            return events.index(after: i) < events.endIndex ? events[events.index(after: i)].date : now
+        }
     }
 
     /// Each sample with the account it belongs to. A sample the timeline cannot place (older than the log, or
@@ -165,24 +356,37 @@ public enum PlanUsage {
         }
     }
 
-    /// Latest usage per account id.
-    public static func accountUsage(samples: [UsageSample], events: [LoginEvent]) -> [String: AccountUsage] {
+    /// What is known per account id: its latest sample, the limits it hit, and when it was last signed in.
+    public static func accountUsage(samples: [UsageSample], events: [LoginEvent], hits: [LimitHit] = [],
+                                    now: Date = Date()) -> [String: AccountUsage] {
+        let timeline = Timeline(events: events)
         let attributed = attribute(samples, events: events)
         let byAccount = Dictionary(grouping: attributed, by: \.account).mapValues { $0.map(\.sample).sorted { $0.date < $1.date } }
+        var hitsByAccount: [String: [LimitHit]] = [:]
+        for h in hits {
+            // A hit in the same second as a sign-in belongs to the account signed in before.
+            if let a = timeline.account(at: h.at.addingTimeInterval(-1)) { hitsByAccount[a, default: []].append(h) }
+        }
         var out: [String: AccountUsage] = [:]
-        for (account, list) in byAccount {
-            guard let last = list.last else { continue }
+        for account in Set(byAccount.keys).union(hitsByAccount.keys) {
+            let list = byAccount[account] ?? []
+            let mine = hitsByAccount[account] ?? []
+            let five = mine.filter { $0.kind == LimitHit.fiveHour }.max { $0.at < $1.at }
+            let week = mine.filter { $0.kind == LimitHit.sevenDay }.max { $0.at < $1.at }
+            let last = list.last
             // Only the latest organization's samples describe the same limits.
-            let same = list.filter { $0.org == last.org }
-            out[account] = AccountUsage(accountId: account, org: last.org, sampledAt: last.date,
-                                        fiveHour: last.fiveHour ?? 0, sevenDay: last.sevenDay,
-                                        fiveHourResetsBy: fiveHourEnd(same), weekAnchor: weekAnchor(same))
+            let same = last.map { l in list.filter { $0.org == l.org } } ?? []
+            out[account] = AccountUsage(accountId: account, org: last?.org, sampledAt: last?.date,
+                                        fiveHour: last?.fiveHour ?? 0, sevenDay: last?.sevenDay,
+                                        fiveHourResetsBy: fiveHourEnd(same), weekAnchor: week?.resetsAt ?? weekAnchor(same),
+                                        fiveHourHitResets: five?.resetsAt, weekHitResets: week?.resetsAt,
+                                        lastUsed: timeline.lastUsed(of: account, now: now))
         }
         return out
     }
 
     public static func accountUsage(paths: HelperPaths) -> [String: AccountUsage] {
-        accountUsage(samples: readSamples(paths: paths), events: timelineEvents(paths: paths))
+        accountUsage(samples: readSamples(paths: paths), events: timelineEvents(paths: paths), hits: LimitHits.scan(paths: paths))
     }
 
     /// Latest end of the five-hour window open at the last sample: five hours after the earliest sample that is
@@ -216,9 +420,11 @@ public enum PlanUsage {
 
     /// True when `usage` was sampled after the account's latest sign-in, so it describes this session and not
     /// an earlier one. Auto-switch only acts on such samples.
-    public static func isCurrent(_ usage: AccountUsage, events: [LoginEvent]) -> Bool {
+    public static func isCurrent(_ usage: AccountUsage, events: [LoginEvent], now: Date = Date()) -> Bool {
+        if usage.limitReached(now) { return true }
+        guard let sampledAt = usage.sampledAt else { return false }
         guard let signIn = Timeline(events: events).lastSignIn(of: usage.accountId) else { return true }
-        return usage.sampledAt >= signIn
+        return sampledAt >= signIn
     }
 }
 
@@ -277,18 +483,21 @@ public enum AutoSwitch {
 
     /// Why the signed-in account should be left, or nil when it is under the threshold.
     public static func reason(_ usage: AccountUsage, threshold: Int, now: Date = Date()) -> String? {
-        let week = usage.sevenDayNow(now) ?? 0, five = usage.fiveHourNow(now)
-        if week >= threshold { return "its weekly limit is at \(week)%" }
-        if five >= threshold { return "its 5-hour limit is at \(five)%" }
+        let week = usage.sevenDay(now), five = usage.fiveHour(now)
+        if week?.limitReached == true { return "it hit its weekly limit" }
+        if five?.limitReached == true { return "it hit its 5-hour limit" }
+        if let w = week, w.percent >= threshold { return "its weekly limit is at \(w.text)" }
+        if let f = five, f.percent >= threshold { return "its 5-hour limit is at \(f.text)" }
         return nil
     }
 
-    /// The least used account under the threshold: lowest weekly use first, then lowest 5-hour use.
-    /// Accounts without any usage data come last.
+    /// The least used account under the threshold: lowest weekly use first, then lowest 5-hour use. A figure that
+    /// is not known counts as halfway, and accounts without any usage data come last.
     public static func pick(_ candidates: [Candidate], threshold: Int, now: Date = Date()) -> Candidate? {
+        func score(_ f: UsageFigure?) -> Int { f?.percent ?? 50 }
         let eligible = candidates.filter { c in
             guard let u = c.usage else { return true }
-            return (u.sevenDayNow(now) ?? 0) < threshold && u.fiveHourNow(now) < threshold
+            return (u.sevenDay(now)?.percent ?? 0) < threshold && (u.fiveHour(now)?.percent ?? 0) < threshold
         }
         return eligible.min { a, b in
             switch (a.usage, b.usage) {
@@ -296,9 +505,9 @@ public enum AutoSwitch {
             case (nil, _): return false
             case (_, nil): return true
             case (let ua?, let ub?):
-                let wa = ua.sevenDayNow(now) ?? 0, wb = ub.sevenDayNow(now) ?? 0
+                let wa = score(ua.sevenDay(now)), wb = score(ub.sevenDay(now))
                 if wa != wb { return wa < wb }
-                let fa = ua.fiveHourNow(now), fb = ub.fiveHourNow(now)
+                let fa = score(ua.fiveHour(now)), fb = score(ub.fiveHour(now))
                 if fa != fb { return fa < fb }
                 return a.accountId < b.accountId
             }
@@ -313,19 +522,38 @@ public enum ChatActivity {
     /// mid-way for longer than `window` (a crash, a permission prompt nobody answered) does not count.
     public static func busyTranscripts(paths: HelperPaths, among ids: Set<String>, window: TimeInterval = 1800,
                                        now: Date = Date()) -> Set<String> {
-        guard !ids.isEmpty else { return [] }
+        stats(paths: paths, among: ids, workingWindow: window, now: now).working
+    }
+
+    /// What the given chats (cli session ids) are doing, from their transcripts.
+    public struct Stats: Sendable, Equatable {
+        /// Mid-turn now: Claude is answering or running a tool.
+        public var working: Set<String> = []
+        /// Written to in the last hour.
+        public var lastHour: Set<String> = []
+        /// Written to since midnight.
+        public var today: Set<String> = []
+        public init() {}
+    }
+
+    public static func stats(paths: HelperPaths, among ids: Set<String>, workingWindow: TimeInterval = 1800,
+                             now: Date = Date()) -> Stats {
+        var out = Stats()
+        guard !ids.isEmpty else { return out }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.contentModificationDateKey]
-        var out = Set<String>()
+        let midnight = Calendar.current.startOfDay(for: now)
         let dirs = (try? fm.contentsOfDirectory(at: paths.projectsRoot, includingPropertiesForKeys: nil)) ?? []
         for dir in dirs {
             // A folder's date changes when a file is added, not when one grows, so every folder is listed.
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? []
             for f in files where f.pathExtension == "jsonl" {
                 let id = f.deletingPathExtension().lastPathComponent
-                guard ids.contains(id), let m = try? f.resourceValues(forKeys: keys).contentModificationDate,
-                      now.timeIntervalSince(m) < window, endsMidTurn(f) else { continue }
-                out.insert(id)
+                guard ids.contains(id), let m = try? f.resourceValues(forKeys: keys).contentModificationDate, m >= midnight || now.timeIntervalSince(m) < 3600
+                else { continue }
+                if m >= midnight { out.today.insert(id) }
+                if now.timeIntervalSince(m) < 3600 { out.lastHour.insert(id) }
+                if now.timeIntervalSince(m) < workingWindow, endsMidTurn(f) { out.working.insert(id) }
             }
         }
         return out

@@ -2,6 +2,7 @@
 //! commands below (see ../API.md for the contract).
 use relay_core::backups;
 use relay_core::claude_app::{self, QuitOptions};
+use relay_core::emails;
 use relay_core::executor::{self, Outcome};
 use relay_core::index::{self, IndexSettings, Order, Role};
 use relay_core::model::{SessionFolder, SessionRecord, Snapshot};
@@ -10,7 +11,7 @@ use relay_core::plans::{self, PullItem, SessionEdit, WriteIntent, WritePlan};
 use relay_core::profiles::{self, LoginProfile, LOCKED};
 use relay_core::scanner;
 use relay_core::usage::{self, activity, auto_switch, AccountHistory, AccountUsage};
-use relay_core::util::{local, now_ms, short};
+use relay_core::util::{local, local_midnight, now_ms, short};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -109,6 +110,18 @@ struct Inner {
     update: UpdateState,
     /// The version Tauri was built with (the release tag), which the updater compares against.
     app_version: String,
+    /// What the signed-in account's chats are doing, for the tray. Read with usage, every minute.
+    chat_stats: Option<ChatStatsView>,
+    /// When the background last read the chat lists again for the stats.
+    stats_scan_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChatStatsView {
+    last_hour: usize,
+    today: usize,
+    /// Desktop session id and title of the chats working now, most recently active first.
+    working: Vec<(String, String)>,
 }
 
 /// What the last update check found.
@@ -234,10 +247,12 @@ impl Inner {
             }
         };
         let now = now_ms();
+        let figure = |f: Option<usage::UsageFigure>| f.map(|f| json!({ "percent": f.percent, "atLeast": f.at_least, "limitReached": f.limit_reached, "text": f.text() }));
         let usage = self.usage.get(id).map(|u| json!({
-            "fiveHour": u.five_hour_now(now),
+            "fiveHour": figure(u.five_hour_now(now)),
             "fiveHourResetsAt": u.five_hour_reset(now),
-            "week": u.seven_day_now(now),
+            "week": figure(u.seven_day_now(now)),
+            "hasWeek": u.seven_day.is_some() || u.week_hit_resets.is_some(),
             "weekResetsAt": u.week_reset(now),
             "sampledAt": u.sampled_at,
             "current": !active || self.active_usage_current,
@@ -927,24 +942,78 @@ fn maintain_profiles(app: &AppHandle, shared: &Shared) {
     }
 }
 
+/// Which email each account belongs to, from Claude Code's login and the start of recent transcripts.
+fn learn_emails(app: &AppHandle, shared: &Shared) {
+    let paths = lock(shared).paths.clone();
+    let found = emails::learn(&paths);
+    let changed = {
+        let mut s = lock(shared);
+        let changed = found != s.emails;
+        if changed {
+            s.emails = found;
+        }
+        changed
+    };
+    if changed {
+        rebuild_tray(app);
+        emit_state(app, false);
+    }
+}
+
+/// What the signed-in account's chats are doing: working now, written to in the last hour, and today.
+/// The chat lists are read again (at most every 5 minutes) only when a recent transcript is not in them yet.
+fn chat_stats(shared: &Shared, paths: &Paths, active: Option<&str>, now: i64) -> Option<ChatStatsView> {
+    let active = active?;
+    let midnight = local_midnight(now);
+    let recent = activity::recent_transcripts(paths, midnight.min(now - 3_600_000));
+    let (known, last_scan) = {
+        let s = lock(shared);
+        let known: HashSet<String> = s.snapshot.folders.iter().flat_map(|f| f.sessions.iter().filter_map(|x| x.cli_session_id.clone())).collect();
+        (known, s.stats_scan_at)
+    };
+    if recent.iter().any(|(id, _, m)| now - m < 3_600_000 && !known.contains(id)) && now - last_scan >= 300_000 {
+        let snap = scanner::scan(paths);
+        let mut s = lock(shared);
+        s.snapshot = snap;
+        s.stats_scan_at = now;
+    }
+    let s = lock(shared);
+    let mut chats: HashMap<String, &SessionRecord> = HashMap::new();
+    for f in s.snapshot.folders.iter().filter(|f| f.folder.account_id == active && !f.folder.is_backup_copy()) {
+        for x in &f.sessions {
+            if let Some(c) = &x.cli_session_id {
+                chats.insert(c.clone(), x);
+            }
+        }
+    }
+    let ids: HashSet<String> = chats.keys().cloned().collect();
+    let st = activity::stats(&recent, &ids, 1_800_000, midnight, now);
+    let mut working: Vec<&SessionRecord> = st.working.iter().filter_map(|c| chats.get(c).copied()).collect();
+    working.sort_by_key(|x| -x.activity());
+    Some(ChatStatsView {
+        last_hour: st.last_hour.len(),
+        today: st.today.len(),
+        working: working.into_iter().map(|x| (x.session_id.clone(), x.title.clone())).collect(),
+    })
+}
+
 /// Read usage, and when `evaluate` is set, let auto-switch act on it.
 fn refresh_usage(app: &AppHandle, shared: &Shared, evaluate: bool) {
     let paths = lock(shared).paths.clone();
     AccountHistory::note_current(&paths);
     let events = usage::timeline_events(&paths);
-    let map = usage::account_usage(&usage::read_samples(&paths), &events);
+    let now = now_ms();
+    let map = usage::account_usage(&usage::read_samples(&paths), &events, &usage::limit_hits::scan(&paths, now), now);
     let active = paths.active_account_id();
-    let current = active.as_deref().and_then(|a| map.get(a)).map(|u| usage::is_current(u, &events)).unwrap_or(false);
-    let emails = index::account_emails(&paths.index_db());
+    let current = active.as_deref().and_then(|a| map.get(a)).map(|u| usage::is_current(u, &events, now)).unwrap_or(false);
     let running = claude_app::is_running();
+    let stats = chat_stats(shared, &paths, active.as_deref(), now);
     {
         let mut s = lock(shared);
         s.usage = map;
         s.active_usage_current = current;
-        if !emails.is_empty() {
-            s.emails = emails;
-        }
         s.claude_running = running;
+        s.chat_stats = stats;
     }
     if evaluate {
         evaluate_auto_switch(app, shared);
@@ -1068,7 +1137,7 @@ fn start_indexing(app: &AppHandle, shared: &Shared) {
         if let Err(e) = &result {
             log_line(&paths, &format!("Indexing: {e}"));
         }
-        let fresh = result.is_ok().then(|| (index::stats(&paths.index_db()), index::account_emails(&paths.index_db())));
+        let fresh = result.is_ok().then(|| (index::stats(&paths.index_db()), emails::learn(&paths)));
         let restart = {
             let mut s = lock(&shared);
             s.index_progress = index::Progress::default();
@@ -1092,6 +1161,14 @@ fn start_indexing(app: &AppHandle, shared: &Shared) {
 /// What the tray menu shows, read from the state in one go.
 #[derive(Clone, Debug, PartialEq)]
 struct TrayModel {
+    /// Hover text of the icon: the signed-in account's usage and chats.
+    tooltip: String,
+    /// "Signed in: ..." and one line per limit.
+    me: Vec<String>,
+    /// "2 chats working · 5 in the last hour · 12 today"
+    chats: Option<String>,
+    /// Menu id and title of the chats working now.
+    working: Vec<(String, String)>,
     /// The current step while a switch runs.
     switching: Option<String>,
     /// Menu id, label, enabled.
@@ -1101,17 +1178,44 @@ struct TrayModel {
     checking: bool,
 }
 
+/// "5h 42% · wk 81%" ("+" when used since Claude last recorded it, "?" when not known), or the limit that was hit.
+fn usage_summary(u: &AccountUsage, now: i64) -> String {
+    let hm = |ms: i64| local(ms).format(if now - ms < 0 && ms - now < 86_400_000 { "%H:%M" } else { "%a %H:%M" }).to_string();
+    let (five, week) = (u.five_hour_now(now), u.seven_day_now(now));
+    if week.map(|w| w.limit_reached).unwrap_or(false) {
+        return format!("weekly limit until {}", u.week_reset(now).map(hm).unwrap_or_else(|| "reset".into()));
+    }
+    if five.map(|f| f.limit_reached).unwrap_or(false) {
+        return format!("5h limit until {}", u.five_hour_reset(now).map(hm).unwrap_or_else(|| "reset".into()));
+    }
+    let mut t = format!("5h {}", five.map(|f| f.text()).unwrap_or_else(|| "?".into()));
+    if u.seven_day.is_some() || week.is_some() {
+        t += &format!(" \u{00B7} wk {}", week.map(|w| w.text()).unwrap_or_else(|| "?".into()));
+    }
+    t
+}
+
+/// One line per limit for the signed-in account: "5-hour: 42%+, resets by 15:30".
+fn usage_detail(u: &AccountUsage, now: i64) -> Vec<String> {
+    let at = |ms: i64| local(ms).format(if ms - now < 86_400_000 { "%H:%M" } else { "%a %H:%M" }).to_string();
+    let line = |name: &str, f: Option<usage::UsageFigure>, reset: Option<i64>| match f {
+        None => format!("{name}: not known"),
+        Some(f) if f.limit_reached => format!("{name}: limit reached, resets {}", reset.map(at).unwrap_or_else(|| "soon".into())),
+        Some(f) => format!("{name}: {}{}", f.text(), reset.map(|r| format!(", resets by {}", at(r))).unwrap_or_default()),
+    };
+    let mut out = vec![line("5-hour", u.five_hour_now(now), u.five_hour_reset(now))];
+    let week = u.seven_day_now(now);
+    if u.seven_day.is_some() || week.is_some() {
+        out.push(line("Week", week, u.week_reset(now)));
+    }
+    out
+}
+
 fn tray_model(s: &Inner) -> TrayModel {
     let now = now_ms();
     let accounts = s.account_ids().into_iter().map(|id| {
         let active = s.active().as_deref() == Some(id.as_str());
-        let usage = s.usage.get(&id).map(|u| {
-            let mut t = format!("   5h {}%", u.five_hour_now(now));
-            if let Some(w) = u.seven_day_now(now) {
-                t += &format!(" \u{00B7} wk {w}%");
-            }
-            t
-        }).unwrap_or_default();
+        let usage = s.usage.get(&id).map(|u| format!("   {}", usage_summary(u, now))).unwrap_or_default();
         let p = s.profile_of(&id);
         let label = if active {
             format!("\u{2713} {}{usage}", s.title_of(&id))
@@ -1122,7 +1226,37 @@ fn tray_model(s: &Inner) -> TrayModel {
         };
         (format!("acct:{id}"), label, !active)
     }).collect();
+    let mut me = vec![];
+    let mut tip = vec!["Relay".to_string()];
+    if let Some(active) = s.active() {
+        me.push(format!("Signed in: {}", s.title_of(&active)));
+        if let Some(u) = s.usage.get(&active) {
+            me.extend(usage_detail(u, now));
+            tip.push(usage_summary(u, now));
+        }
+    }
+    let chats = s.chat_stats.as_ref().map(|c| {
+        let working = match c.working.len() {
+            0 => "No chat working".to_string(),
+            1 => "1 chat working".to_string(),
+            n => format!("{n} chats working"),
+        };
+        if !c.working.is_empty() {
+            tip.push(working.clone());
+        }
+        format!("{working} \u{00B7} {} in the last hour \u{00B7} {} today", c.last_hour, c.today)
+    });
+    let working = s.chat_stats.as_ref().map(|c| c.working.iter().take(12).map(|(id, t)| {
+        let t = if t.is_empty() { "Untitled chat".to_string() } else { t.chars().take(60).collect() };
+        (format!("chat:{id}"), t)
+    }).collect()).unwrap_or_default();
+    // Windows cuts tray tooltips at 127 characters.
+    let tooltip: String = tip.join("\n").chars().take(127).collect();
     TrayModel {
+        tooltip,
+        me,
+        chats,
+        working,
         switching: s.switching.then(|| s.steps.last().cloned().unwrap_or_else(|| "starting".into())),
         accounts,
         auto: s.settings.auto_switch_enabled
@@ -1137,10 +1271,26 @@ fn build_tray_menu(app: &AppHandle, m: &TrayModel) -> tauri::Result<Menu<tauri::
     menu.append(&MenuItem::with_id(app, "open", "Open Relay", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "search", "Search Chats", true, None::<&str>)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    for (i, line) in m.me.iter().enumerate() {
+        menu.append(&MenuItem::with_id(app, format!("me{i}"), line, false, None::<&str>)?)?;
+    }
+    if let Some(c) = &m.chats {
+        menu.append(&MenuItem::with_id(app, "chats", c, false, None::<&str>)?)?;
+    }
+    if !m.working.is_empty() {
+        let sub = Submenu::with_id(app, "working", "Working Now", true)?;
+        for (id, title) in &m.working {
+            sub.append(&MenuItem::with_id(app, id, title, true, None::<&str>)?)?;
+        }
+        menu.append(&sub)?;
+    }
+    if !m.me.is_empty() || m.chats.is_some() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
     if let Some(step) = &m.switching {
         menu.append(&MenuItem::with_id(app, "status", format!("Switching: {step}"), false, None::<&str>)?)?;
     } else {
-        menu.append(&MenuItem::with_id(app, "header", "Claude account", false, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(app, "header", "Switch account", false, None::<&str>)?)?;
         for (id, label, enabled) in &m.accounts {
             menu.append(&MenuItem::with_id(app, id, label, *enabled, None::<&str>)?)?;
         }
@@ -1175,6 +1325,7 @@ fn rebuild_tray(app: &AppHandle) {
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(tray) = app2.tray_by_id("main") else { return };
+        let _ = tray.set_tooltip(Some(&model.tooltip));
         if let Ok(menu) = build_tray_menu(&app2, &model) {
             if tray.set_menu(Some(menu)).is_ok() {
                 *LAST_TRAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
@@ -1210,6 +1361,9 @@ fn on_menu(app: &AppHandle, id: &str) {
                     }
                 });
             });
+        }
+        _ if id.starts_with("chat:") => {
+            let _ = claude_app::open_url(&format!("claude://claude.ai/epitaxy/{}", &id["chat:".len()..]));
         }
         _ => {
             let Some(account) = id.strip_prefix("acct:").map(String::from) else { return };
@@ -1310,7 +1464,7 @@ pub fn run() {
         profiles: profiles::list(&paths),
         usage: HashMap::new(),
         active_usage_current: false,
-        emails: index::account_emails(&paths.index_db()),
+        emails: emails::known(&paths),
         claude_running: claude_app::is_running(),
         switching: false,
         steps: vec![],
@@ -1326,6 +1480,8 @@ pub fn run() {
         index_restart: false,
         update: UpdateState::default(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        chat_stats: None,
+        stats_scan_at: now_ms(),
         settings,
         paths,
     };
@@ -1379,14 +1535,22 @@ pub fn run() {
             if std::env::var_os("RELAY_NO_BACKGROUND").is_none() {
                 let paths = lock(&shared).paths.clone();
                 let (app1, shared1, paths1) = (handle.clone(), shared.clone(), paths.clone());
-                thread::spawn(move || loop {
-                    guarded(&paths1, "Background refresh", || {
-                        lock(&shared1).follow_claude_dir();
-                        maintain_profiles(&app1, &shared1);
-                        refresh_usage(&app1, &shared1, true);
-                        emit_state(&app1, false);
-                    });
-                    thread::sleep(Duration::from_secs(60));
+                thread::spawn(move || {
+                    let mut round = 0u64;
+                    loop {
+                        guarded(&paths1, "Background refresh", || {
+                            lock(&shared1).follow_claude_dir();
+                            maintain_profiles(&app1, &shared1);
+                            refresh_usage(&app1, &shared1, true);
+                            emit_state(&app1, false);
+                        });
+                        // Account emails: at start, then every 10 minutes, without waiting for the search index.
+                        if round % 10 == 0 {
+                            guarded(&paths1, "Finding account emails", || learn_emails(&app1, &shared1));
+                        }
+                        round += 1;
+                        thread::sleep(Duration::from_secs(60));
+                    }
                 });
                 let (app2, shared2, paths2) = (handle.clone(), shared.clone(), paths.clone());
                 thread::spawn(move || loop {
@@ -1409,8 +1573,7 @@ pub fn run() {
                 });
             } else {
                 let paths = lock(&shared).paths.clone();
-                let events = usage::timeline_events(&paths);
-                lock(&shared).usage = usage::account_usage(&usage::read_samples(&paths), &events);
+                lock(&shared).usage = usage::account_usage_for(&paths);
             }
             Ok(())
         })

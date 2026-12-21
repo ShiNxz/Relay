@@ -53,7 +53,7 @@ Relay sits next to Claude in the menu bar (macOS) or the tray (Windows) and fixe
    - **macOS** (14 Sonoma or newer): open `Relay-<version>.dmg` and drag Relay to Applications. The build is not notarized yet, so the first time macOS refuses to open it: click **Done**, then **System Settings > Privacy & Security > Open Anyway**. Or run `xattr -dr com.apple.quarantine /Applications/Relay.app`.
    - **Windows** (10 or 11): run `Relay-<version>-windows-x64-setup.exe`. It installs for your user only. The installer is not code signed, so SmartScreen may warn: click **More info > Run anyway**.
 2. **Save your accounts.** Open **Accounts**. Click **Save** on the account Claude is signed in to, then **Log In and Save** on each other account and log in to it in Claude. Relay saves it by itself within a minute.
-3. **Switch** from the menu bar or tray icon, or with **Switch** in Accounts. Optionally turn on **Auto-switch** there.
+3. **Switch** from the menu bar or tray icon, or with **Switch** in Accounts. Optionally turn on **Auto-switch** there. The icon's menu also shows the signed-in account's usage, how many of its chats are working right now, and how many were active in the last hour and today; open a working chat from there.
 
 Two things end a saved login, because Claude ends that session on the server: **Log out** inside Claude, and signing in to a saved account again by hand. So switch only with Relay. It keeps the signed-in account's saved copy fresh by itself.
 
@@ -66,12 +66,18 @@ Two things end a saved login, because Claude ends that session on the server: **
 <details>
 <summary><b>Usage numbers</b>: where they come from and how fresh they are</summary>
 
-The Claude app keeps its own record of plan usage in `plan-usage-history.json` in its folder: the percent used of the 5-hour and the weekly limit, taken about every 30 minutes while Claude runs. Relay reads that file. A record names an organization, not an account, so Relay matches each one to the account that was signed in when it was taken, using Claude's sign-in lines in its log, Relay's own note of which account it switched to, and the times of its login backups.
+Relay reads two records Claude already keeps on your computer:
 
-- **The signed-in account** is at most about 30 minutes behind.
-- **Other accounts** show their last figure from when they were signed in. A limit counts as reset once its window has surely passed: the 5-hour limit five hours after its window started, the weekly limit a week after the reading, or earlier when Relay saw that account's weekly figure reset before (weekly limits reset at the same time each week).
-- **Reset times** read "resets by": the limit resets at or before that time.
-- An account that has never been signed in while Claude was running has no usage yet.
+- **Claude's usage samples** in `plan-usage-history.json` in its folder: the percent used of the 5-hour and the weekly limit. Claude takes one when it starts, and every 30 minutes for a day after you open the usage view from Claude's own menu bar or tray icon. A sample names an organization, not an account, so Relay matches each one to the account that was signed in when it was taken, using Claude's sign-in lines in its log, Relay's own note of which account it switched to, and the times of its login backups.
+- **Limits your chats hit**, from Claude Code's transcripts (`~/.claude/projects`). When Claude refuses a reply for a limit, the transcript records which limit and its exact reset time. Relay reads only what was added since its last look.
+
+What you see:
+
+- **100%, limit reached** with the exact reset time, from the moment a chat hit the limit until it resets.
+- **42%** is the last sample, while its window is still open. **42%+** means the account was used after that sample, so the real figure is higher.
+- **0%** once a window has passed and the account was not used since.
+- **?** when Relay can't know: the account was used after its last sample and that window has reset since. Opening Claude's own usage view makes Claude sample again.
+- **Reset times** read "resets by": the limit resets at or before that time. Weekly limits reset at the same time each week, so a hit weekly limit fixes the time for later weeks too.
 
 Relay never asks Anthropic's servers for usage. That would need your login tokens, and Relay never decrypts or sends them.
 </details>
@@ -156,12 +162,12 @@ Edits change only the listed top-level keys; the rest of the file stays byte for
 
 ## Known gaps
 
-- **Usage is Claude's own record**: about 30 minutes behind for the signed-in account, last known for the others. Reset times are estimates.
+- **Usage is Claude's own record**: Claude samples it when it starts (more often only after you open its usage view), so between samples Relay shows a floor (42%+) or ? rather than a guess. Limits that were hit show exactly.
 - **Auto-switch can't continue a stopped chat** by itself; send "continue" in it after the switch.
 - **Applying a change or switching quits Claude**, which stops running Code chats until it reopens. Auto-switch waits for them by default; manual actions don't.
 - **Pins** also live in Claude's web storage, which Relay does not edit, so the sidebar may not follow a pin change.
 - **Claude updates** can move or change these files. The schema check should then block writes until Relay is updated.
-- **Emails** are only known for accounts with at least one Code transcript from a recent Claude version; others show their account id.
+- **Emails** come from Claude Code's own login (`~/.claude.json`) and the start of Code transcripts. An account with neither shows its account id; give it a name with Rename.
 - **Updating on macOS** replaces Relay where it is installed, so that folder must be writable by you (it is for `/Applications` on an admin account). Otherwise Relay points you to the release page.
 - **Windows:** Claude may keep its login files locked while it runs, so saving a login can need Claude to close for a moment (Relay asks). If Claude only hides in the tray when its window closes, Relay ends it after 30 seconds when **If Claude does not close, force it to quit** is on (the default).
 

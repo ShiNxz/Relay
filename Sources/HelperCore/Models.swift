@@ -87,6 +87,20 @@ public struct Snapshot: Sendable {
 
     public var allSessions: [SessionRecord] { folders.flatMap(\.sessions) }
 
+    /// True when a new scan found exactly what this one did, so the window has nothing to redraw.
+    public func sameContent(as other: Snapshot) -> Bool {
+        guard activeAccountId == other.activeAccountId, folders.count == other.folders.count else { return false }
+        for (a, b) in zip(folders, other.folders) {
+            guard a.folder == b.folder, a.sessions == b.sessions,
+                  Set(a.deletedMarkers.keys) == Set(b.deletedMarkers.keys),
+                  a.archivedIndex.exists == b.archivedIndex.exists, a.archivedIndex.ids == b.archivedIndex.ids,
+                  a.archivedIndex.problem == b.archivedIndex.problem,
+                  a.unreadable.map(\.0) == b.unreadable.map(\.0), a.unreadable.map(\.1) == b.unreadable.map(\.1)
+            else { return false }
+        }
+        return true
+    }
+
     public func folder(id: String) -> FolderScan? { folders.first { $0.folder.id == id } }
 
     /// cli session id (current or prior) -> desktop sessions using it

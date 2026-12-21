@@ -83,6 +83,14 @@ public enum SessionScanner {
         return Snapshot(folders: folders, activeAccountId: paths.activeAccountId(), scannedAt: Date())
     }
 
+    /// Like `scan`, but parses only session files that changed since the cache last saw them. For the window,
+    /// which reads the chat lists every time it comes to the front.
+    public static func scan(paths: HelperPaths, cache: ScanCache) -> Snapshot {
+        let folders = listFolders(root: paths.sessionsRoot).map { scanFolder($0, cache: cache) }
+        cache.keepOnly(Set(folders.flatMap { $0.sessions.map(\.fileURL.path) }))
+        return Snapshot(folders: folders, activeAccountId: paths.activeAccountId(), scannedAt: Date())
+    }
+
     public static func readArchivedIndex(_ folder: SessionFolder) -> ArchivedIndex {
         let url = folder.archivedIndexURL
         guard fm.fileExists(atPath: url.path) else { return ArchivedIndex(url: url, exists: false, ids: [], problem: nil) }
@@ -93,7 +101,10 @@ public enum SessionScanner {
         return ArchivedIndex(url: url, exists: true, ids: parsed.ids, problem: parsed.problem)
     }
 
-    public static func scanFolder(_ folder: SessionFolder) -> FolderScan {
+    public static func scanFolder(_ folder: SessionFolder) -> FolderScan { scanFolder(folder, cache: nil) }
+
+    /// `cache` is only for the window: plans and writes always read the files themselves.
+    public static func scanFolder(_ folder: SessionFolder, cache: ScanCache?) -> FolderScan {
         let idx = readArchivedIndex(folder)
         let archivedSet = Set(idx.ids ?? [])
         var sessions: [SessionRecord] = []
@@ -107,6 +118,13 @@ public enum SessionScanner {
                 continue
             }
             guard name.hasPrefix("local_"), name.hasSuffix(".json") else { continue }
+            // Taken before reading, so a write during the read makes the next scan read the file again.
+            let key = cache != nil ? ScanCache.FileKey(path: url.path) : nil
+            if let cache, let key, let hit = cache.record(url.path, key) {
+                let inIndex = archivedSet.contains(hit.sessionId)
+                sessions.append(hit.inArchivedIndex == inIndex ? hit : hit.with(inArchivedIndex: inIndex))
+                continue
+            }
             let attrs = try? fm.attributesOfItem(atPath: url.path)
             let mtime = attrs?[.modificationDate] as? Date ?? .distantPast
             let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
@@ -117,7 +135,9 @@ public enum SessionScanner {
             guard let dict = obj as? [String: Any] else {
                 unreadable.append((url, "not valid JSON")); continue
             }
-            sessions.append(record(dict, url: url, folder: folder, mtime: mtime, size: size, archivedSet: archivedSet))
+            let r = record(dict, url: url, folder: folder, mtime: mtime, size: size, archivedSet: archivedSet)
+            if let cache, let key { cache.store(url.path, key, r) }
+            sessions.append(r)
         }
         return FolderScan(folder: folder, sessions: sessions, archivedIndex: idx, deletedMarkers: markers, unreadable: unreadable)
     }
@@ -148,5 +168,58 @@ public enum SessionScanner {
             model: d["model"] as? String,
             problems: SchemaGuard.sessionProblems(d, fileURL: url)
         )
+    }
+}
+
+/// Parsed session files by path, each kept with the file's identity at the time (inode, size, modification and
+/// change times), so an unchanged file is not read again. Any write, a rename into place, or a reset modification
+/// time changes one of them. Safe to use from several threads.
+public final class ScanCache: @unchecked Sendable {
+    struct FileKey: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeNs: Int64
+        let ctimeNs: Int64
+
+        init?(path: String) {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            inode = UInt64(st.st_ino)
+            size = Int64(st.st_size)
+            mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+            ctimeNs = Int64(st.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(st.st_ctimespec.tv_nsec)
+        }
+
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: (key: FileKey, record: SessionRecord)] = [:]
+
+    public init() {}
+
+    func record(_ path: String, _ key: FileKey) -> SessionRecord? {
+        lock.lock(); defer { lock.unlock() }
+        guard let e = entries[path], e.key == key else { return nil }
+        return e.record
+    }
+
+    func store(_ path: String, _ key: FileKey, _ record: SessionRecord) {
+        lock.lock(); defer { lock.unlock() }
+        entries[path] = (key, record)
+    }
+
+    /// Forget files that are gone.
+    func keepOnly(_ paths: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        entries = entries.filter { paths.contains($0.key) }
+    }
+}
+
+extension SessionRecord {
+    func with(inArchivedIndex: Bool) -> SessionRecord {
+        SessionRecord(folder: folder, fileURL: fileURL, sessionId: sessionId, cliSessionId: cliSessionId,
+                      priorCliSessionIds: priorCliSessionIds, title: title, titleSource: titleSource, cwd: cwd,
+                      isArchived: isArchived, isStarred: isStarred, lastActivityAt: lastActivityAt, createdAt: createdAt,
+                      fileMTime: fileMTime, fileSize: fileSize, inArchivedIndex: inArchivedIndex, model: model, problems: problems)
     }
 }

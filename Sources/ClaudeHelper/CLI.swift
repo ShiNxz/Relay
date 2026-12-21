@@ -17,7 +17,7 @@ enum CLI {
             usage: \(URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent) --cli <command>
               selftest                             run the built-in tests against temp fixtures
               scan                                 list folders and sessions
-              accounts                             account folders with the email each belongs to (from the index)
+              accounts                             account folders with the email each belongs to
               roundtrip                            check the JSON patcher on every session file (no writes)
               index [--tools] [--subagents]        update the search index
               search <query> [--role user|assistant|tool]
@@ -76,27 +76,29 @@ enum CLI {
                 out("installed \(plist?["CFBundleShortVersionString"] ?? "?") at \(app.path); old copy at \(old.path)")
             case "usage":
                 // Read-only: each account's latest plan usage from Claude's usage history.
-                let emails = TranscriptIndex.accountEmails(paths: paths)
+                let emails = AccountEmails.learn(paths: paths)
                 let events = PlanUsage.timelineEvents(paths: paths)
                 let samples = PlanUsage.readSamples(paths: paths)
                 let attributed = PlanUsage.attribute(samples, events: events)
-                out("\(samples.count) samples, \(attributed.count) matched to an account, \(events.count) sign-in events in the log")
+                let hits = LimitHits.scan(paths: paths)
+                out("\(samples.count) samples, \(attributed.count) matched to an account, \(events.count) sign-in events, \(hits.count) limit hits in the last 8 days")
                 let now = Date()
                 func pct(_ v: Int?) -> String { v.map { "\($0)%" } ?? "-" }
+                func fig(_ f: UsageFigure?) -> String { f.map { $0.text + ($0.limitReached ? " (limit reached)" : "") } ?? "not known" }
                 func when(_ d: Date?) -> String { d.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "-" }
                 let snap = SessionScanner.scan(paths: paths)
                 let mine = snap.folders.filter { $0.folder.accountId == snap.activeAccountId }.flatMap(\.sessions)
                 let busy = ChatActivity.busyTranscripts(paths: paths, among: Set(mine.compactMap(\.cliSessionId)))
                 let busyTitles = Set(mine.filter { $0.cliSessionId.map(busy.contains) ?? false }.map(\.title))
                 out("chats of the signed-in account mid-turn now: \(busy.count)" + (busyTitles.isEmpty ? "" : " (" + busyTitles.sorted().joined(separator: ", ") + ")"))
-                for (id, u) in PlanUsage.accountUsage(samples: samples, events: events).sorted(by: { $0.key < $1.key }) {
-                    out("\(emails[id] ?? String(id.prefix(8)))  org \(u.org.prefix(8))  sampled \(when(u.sampledAt))")
-                    out("  5-hour \(pct(u.fiveHour)) then, \(pct(u.fiveHourNow(now))) now, resets by \(when(u.fiveHourReset(now)))")
-                    out("  week   \(pct(u.sevenDay)) then, \(pct(u.sevenDayNow(now))) now, resets by \(when(u.weekReset(now)))"
+                for (id, u) in PlanUsage.accountUsage(samples: samples, events: events, hits: hits, now: now).sorted(by: { $0.key < $1.key }) {
+                    out("\(emails[id] ?? String(id.prefix(8)))  org \(u.org.map { String($0.prefix(8)) } ?? "-")  sampled \(when(u.sampledAt))  last signed in \(when(u.lastUsed))")
+                    out("  5-hour \(pct(u.sampledAt == nil ? nil : u.fiveHour)) then, \(fig(u.fiveHour(now))) now, resets by \(when(u.fiveHourReset(now)))")
+                    out("  week   \(pct(u.sevenDay)) then, \(fig(u.sevenDay(now))) now, resets by \(when(u.weekReset(now)))"
                         + (PlanUsage.isCurrent(u, events: events) ? "" : "  (from before the latest sign-in)"))
                 }
             case "accounts":
-                let emails = TranscriptIndex.accountEmails(paths: paths)
+                let emails = AccountEmails.learn(paths: paths)
                 let active = paths.activeAccountId()
                 for f in SessionScanner.listFolders(root: paths.sessionsRoot) {
                     out(f.id + "  " + (emails[f.accountId] ?? "(email unknown)") + (f.accountId == active ? "  signed in" : ""))

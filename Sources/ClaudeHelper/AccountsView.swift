@@ -75,7 +75,7 @@ struct AccountsView: View {
         }
         .formStyle(.grouped)
         .onAppear {
-            model.refresh()
+            model.refreshInBackground()
             model.refreshUsage()
         }
         .sheet(item: $renaming) { p in
@@ -105,12 +105,13 @@ extension AccountsView {
     }
 }
 
-/// Percent used of one limit, as a small bar.
+/// Percent used of one limit, as a small bar. No figure: not known.
 struct UsageMeter: View {
     let label: String
-    let percent: Int
+    let figure: UsageFigure?
     let detail: String?
 
+    var percent: Int { figure?.percent ?? 0 }
     var color: Color { percent >= 90 ? .red : percent >= 70 ? .orange : .green }
 
     var body: some View {
@@ -118,11 +119,16 @@ struct UsageMeter: View {
             Text(label).foregroundStyle(.secondary).fixedSize()
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.2))
-                Capsule().fill(color).frame(width: max(percent > 0 ? 3 : 0, 70 * CGFloat(min(percent, 100)) / 100))
+                if figure != nil {
+                    Capsule().fill(color).frame(width: max(percent > 0 ? 3 : 0, 70 * CGFloat(min(percent, 100)) / 100))
+                }
             }
             .frame(width: 70, height: 6)
-            Text("\(percent)%").monospacedDigit().fixedSize().frame(minWidth: 34, alignment: .leading)
-            if let detail { Text(detail).foregroundStyle(.secondary).lineLimit(1).fixedSize() }
+            Text(figure?.text ?? "?").monospacedDigit().fixedSize().frame(minWidth: 34, alignment: .leading)
+                .foregroundStyle(figure == nil ? .secondary : .primary)
+            if let detail {
+                Text(detail).foregroundStyle(figure?.limitReached == true ? .red : .secondary).lineLimit(1).fixedSize()
+            }
         }
         .font(.caption)
     }
@@ -139,28 +145,40 @@ struct UsageLine: View {
         return d.formatted(.dateTime.day().month(.abbreviated))
     }
 
+    static let help = "From Claude's own records: the usage Claude samples when it starts (and every 30 minutes for a day after "
+        + "you open the usage view from its menu bar icon), and every limit a chat hit, with its exact reset time. "
+        + "A + means the account was used after the last sample, so the real figure is higher. "
+        + "? means not known: the account was used after its last sample and that window has reset since."
+
+    func detail(_ f: UsageFigure?, reset: Date?) -> String? {
+        if f?.limitReached == true { return "limit reached, resets " + (reset.map(Self.when) ?? "soon") }
+        return reset.map { "resets by " + Self.when($0) }
+    }
+
     var body: some View {
         if let u = usage {
             let now = Date()
+            let five = u.fiveHour(now), week = u.sevenDay(now)
             HStack(spacing: 14) {
-                UsageMeter(label: "5-hour", percent: u.fiveHourNow(now), detail: u.fiveHourReset(now).map { "resets by " + Self.when($0) })
-                if let week = u.sevenDayNow(now) {
-                    UsageMeter(label: "Week", percent: week, detail: u.weekReset(now).map { "resets by " + Self.when($0) })
+                UsageMeter(label: "5-hour", figure: five, detail: detail(five, reset: u.fiveHourReset(now)))
+                if u.sevenDay != nil || week != nil {
+                    UsageMeter(label: "Week", figure: week, detail: detail(week, reset: u.weekReset(now)))
                 }
-                Text(asOf(u, now)).font(.caption).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                if let s = u.sampledAt { Text(asOf(s, now)).font(.caption).foregroundStyle(.tertiary).lineLimit(1).fixedSize() }
             }
-            .help("From Claude's own usage records. Updated about every 30 minutes while this account is signed in; for other accounts it is the last known figure, and a limit counts as reset once its window has passed.")
+            .help(Self.help)
         } else {
-            Text(isActive ? "No usage recorded yet. Claude records it about every 30 minutes." : "No usage known. Claude records it while this account is signed in.")
+            Text(isActive ? "No usage known yet. Claude samples it when it starts, and limits show here as soon as a chat hits one."
+                          : "No usage known. Claude samples it while this account is signed in.")
                 .font(.caption).foregroundStyle(.tertiary)
         }
     }
 
-    func asOf(_ u: AccountUsage, _ now: Date) -> String {
-        let age = now.timeIntervalSince(u.sampledAt)
-        if age < 120 { return "just now" }
-        if age < 3600 { return "\(Int(age / 60)) min ago" }
-        return "as of " + Self.when(u.sampledAt)
+    func asOf(_ sampled: Date, _ now: Date) -> String {
+        let age = now.timeIntervalSince(sampled)
+        if age < 120 { return "sampled just now" }
+        if age < 3600 { return "sampled \(Int(age / 60)) min ago" }
+        return "sampled " + Self.when(sampled)
     }
 }
 

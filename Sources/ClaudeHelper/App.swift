@@ -35,12 +35,34 @@ struct MenuBarLabel: View {
     }
 }
 
-/// "5h 42% · wk 81%" for menus, or nil without data.
-func usageSummary(_ u: AccountUsage?) -> String? {
+/// "5h 42% · wk 81%" for menus ("+" when used since Claude last recorded it, "?" when not known), or nil without data.
+func usageSummary(_ u: AccountUsage?, now: Date = Date()) -> String? {
     guard let u else { return nil }
-    var parts = ["5h \(u.fiveHourNow())%"]
-    if let w = u.sevenDayNow() { parts.append("wk \(w)%") }
+    let five = u.fiveHour(now), week = u.sevenDay(now)
+    if week?.limitReached == true { return "weekly limit until " + (u.weekReset(now).map(UsageLine.when) ?? "reset") }
+    if five?.limitReached == true { return "5h limit until " + (u.fiveHourReset(now).map(UsageLine.when) ?? "reset") }
+    var parts = ["5h " + (five?.text ?? "?")]
+    if u.sevenDay != nil || week != nil { parts.append("wk " + (week?.text ?? "?")) }
     return parts.joined(separator: " \u{00B7} ")
+}
+
+/// One line per limit for the signed-in account: "5-hour: 42%+, resets by 15:30".
+func usageDetail(_ u: AccountUsage, now: Date = Date()) -> [String] {
+    func line(_ name: String, _ f: UsageFigure?, _ reset: Date?) -> String {
+        guard let f else { return name + ": not known" }
+        if f.limitReached { return name + ": limit reached, resets " + (reset.map(UsageLine.when) ?? "soon") }
+        return name + ": " + f.text + (reset.map { ", resets by " + UsageLine.when($0) } ?? "")
+    }
+    var out = [line("5-hour", u.fiveHour(now), u.fiveHourReset(now))]
+    let week = u.sevenDay(now)
+    if u.sevenDay != nil || week != nil { out.append(line("Week", week, u.weekReset(now))) }
+    return out
+}
+
+/// "2 chats working · 5 in the last hour · 12 today"
+func chatStatsLine(_ c: AppModel.ChatStats) -> String {
+    let working = c.working.isEmpty ? "No chat working" : c.working.count == 1 ? "1 chat working" : "\(c.working.count) chats working"
+    return working + " \u{00B7} \(c.lastHour) in the last hour \u{00B7} \(c.today) today"
 }
 
 struct MenuContent: View {
@@ -52,10 +74,27 @@ struct MenuContent: View {
         Button("Search Chats") { show(.search) }
         Button("Sync Chats") { show(.sync) }
         Divider()
+        if let me = model.accountEntries.first(where: \.isActive) {
+            Text("Signed in: " + me.title)
+            if let u = me.usage {
+                ForEach(usageDetail(u), id: \.self) { Text($0) }
+            }
+        }
+        if let c = model.chatStats {
+            Text(chatStatsLine(c))
+            if !c.working.isEmpty {
+                Menu("Working Now") {
+                    ForEach(c.working.prefix(12)) { chat in
+                        Button(chat.title.isEmpty ? "Untitled chat" : String(chat.title.prefix(60))) { model.openWorkingChat(chat) }
+                    }
+                }
+            }
+        }
+        Divider()
         if model.switching {
             Text("Switching: " + (model.switchSteps.last ?? "starting"))
         } else if !model.accountEntries.isEmpty {
-            Text("Claude account")
+            Text("Switch account")
             ForEach(model.accountEntries) { e in
                 let usage = usageSummary(e.usage).map { "   " + $0 } ?? ""
                 if e.isActive {
@@ -148,8 +187,11 @@ struct MainView: View {
         .task {
             if let dir = SelfCheck.outputDir { await SelfCheck.run(model: model, dir: dir) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            model.refresh()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            // Only the main window, not its sheets and alerts. Read off the main thread, and the window
+            // only redraws when a chat changed, so switching back to Relay stays quick.
+            guard (note.object as? NSWindow)?.title == AppInfo.name else { return }
+            model.refreshInBackground()
         }
     }
 }

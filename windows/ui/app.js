@@ -1070,23 +1070,35 @@ async function resultOpen() {
 
 // ---------------------------------------------------------------- accounts
 
+const USAGE_HELP = "From Claude's own records: the usage Claude samples when it starts (and every 30 minutes for a day after you open the usage view from its tray icon), "
+  + "and every limit a chat hit, with its exact reset time. A + means the account was used after the last sample, so the real figure is higher. "
+  + "? means not known: the account was used after its last sample and that window has reset since.";
+
 function usageLine(a) {
   const u = a.usage;
   if (!u) {
-    return '<div class="usage faint">' + (a.isActive ? "No usage recorded yet. Claude records it about every 30 minutes." : "No usage known. Claude records it while this account is signed in.") + "</div>";
+    return '<div class="usage faint">' + (a.isActive ? "No usage known yet. Claude samples it when it starts, and limits show here as soon as a chat hits one." : "No usage known. Claude samples it while this account is signed in.") + "</div>";
   }
-  const age = Date.now() - u.sampledAt;
-  const asOf = age < 120e3 ? "just now" : age < 3600e3 ? Math.floor(age / 60e3) + " min ago" : "as of " + when(u.sampledAt);
-  return '<div class="usage" title="From Claude\'s own usage records. Updated about every 30 minutes while this account is signed in; for other accounts it is the last known figure, and a limit counts as reset once its window has passed.">'
+  let asOf = "";
+  if (u.sampledAt) {
+    const age = Date.now() - u.sampledAt;
+    asOf = age < 120e3 ? "sampled just now" : age < 3600e3 ? "sampled " + Math.floor(age / 60e3) + " min ago" : "sampled " + when(u.sampledAt);
+  }
+  return '<div class="usage" title="' + esc(USAGE_HELP) + '">'
     + meter("5-hour", u.fiveHour, u.fiveHourResetsAt)
-    + (u.week != null ? meter("Week", u.week, u.weekResetsAt) : "")
-    + '<span class="faint">' + esc(asOf) + "</span></div>";
+    + (u.hasWeek || u.week ? meter("Week", u.week, u.weekResetsAt) : "")
+    + (asOf ? '<span class="faint">' + esc(asOf) + "</span>" : "") + "</div>";
 }
-function meter(label, pct, resets) {
-  const p = Math.max(0, Math.min(100, pct || 0));
+/** One limit: `f` is {percent, atLeast, limitReached, text}, or null when not known. */
+function meter(label, f, resets) {
+  const p = f ? Math.max(0, Math.min(100, f.percent || 0)) : 0;
   const fill = p >= 90 ? "fill-red" : p >= 70 ? "fill-orange" : "fill-green";
-  return '<span class="meter"><span class="m-label">' + label + '</span><span class="m-bar" role="meter" aria-label="' + label + '" aria-valuenow="' + p + '" aria-valuemin="0" aria-valuemax="100"><div class="' + fill + '" style="width:' + p + '%"></div></span>'
-    + '<span class="m-pct">' + p + "%</span>" + (resets && resets > Date.now() ? '<span class="m-detail">resets by ' + esc(when(resets)) + "</span>" : "") + "</span>";
+  const soon = resets && resets > Date.now();
+  const detail = f && f.limitReached ? '<span class="m-detail warn">limit reached, resets ' + esc(soon ? when(resets) : "soon") + "</span>"
+    : soon ? '<span class="m-detail">resets by ' + esc(when(resets)) + "</span>" : "";
+  return '<span class="meter"><span class="m-label">' + label + '</span><span class="m-bar" role="meter" aria-label="' + label + '" aria-valuenow="' + p + '" aria-valuemin="0" aria-valuemax="100">'
+    + (f ? '<div class="' + fill + '" style="width:' + p + '%"></div>' : "") + "</span>"
+    + '<span class="m-pct' + (f ? "" : " faint") + '">' + esc(f ? f.text : "?") + "</span>" + detail + "</span>";
 }
 
 function accountCard(a) {
